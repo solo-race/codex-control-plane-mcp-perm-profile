@@ -28,7 +28,7 @@ python .\scripts\external_mcp_client.py daemon-stop
 ```
 
 By default the helper loads the environment from the local `.codex/config.toml`
-MCP entry named `openclaw-codex`, then applies:
+MCP entry named `codex-control-plane-mcp`, then applies:
 
 ```text
 CODEX_MCP_EXECUTION_MODE=client

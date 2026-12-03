@@ -41,7 +41,6 @@ mcp
 mcp-server
 model-context-protocol
 openai-codex
-openclaw
 orchestration
 python
 ```

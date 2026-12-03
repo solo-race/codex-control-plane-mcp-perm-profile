@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openclaw_codex_mcp.transcripts import infer_transcript_tail_status, parse_transcript, read_session_meta
+from codex_control_plane_mcp.transcripts import infer_transcript_tail_status, parse_transcript, read_session_meta
 
 
 class TranscriptTests(unittest.TestCase):

@@ -16,7 +16,7 @@ Run the core checks before sending a pull request:
 
 ```powershell
 python -m pytest -q
-python -m compileall -q openclaw_codex_mcp codex_control_plane_mcp tests scripts
+python -m compileall -q codex_control_plane_mcp tests scripts
 git diff --check
 ```
 

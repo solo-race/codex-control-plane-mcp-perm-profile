@@ -13,13 +13,13 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import SimpleNamespace
 
-from openclaw_codex_mcp.catalog import project_id_for_path
-from openclaw_codex_mcp.config import ServerConfig, path_key
-from openclaw_codex_mcp.diagnostics import analyze_context, event_to_tool, redact_payload, redact_text
-from openclaw_codex_mcp.errors import CodexMcpError
-from openclaw_codex_mcp.hook_installer import hook_status, install_hooks, uninstall_hooks
-from openclaw_codex_mcp.hooks.codex_sqlite_journal import record_payload
-from openclaw_codex_mcp.pending_interactions import (
+from codex_control_plane_mcp.catalog import project_id_for_path
+from codex_control_plane_mcp.config import ServerConfig, path_key
+from codex_control_plane_mcp.diagnostics import analyze_context, event_to_tool, redact_payload, redact_text
+from codex_control_plane_mcp.errors import CodexMcpError
+from codex_control_plane_mcp.hook_installer import hook_status, install_hooks, uninstall_hooks
+from codex_control_plane_mcp.hooks.codex_sqlite_journal import record_payload
+from codex_control_plane_mcp.pending_interactions import (
     COMMAND_APPROVAL_METHOD,
     FILE_APPROVAL_METHOD,
     MCP_ELICITATION_METHOD,
@@ -29,15 +29,15 @@ from openclaw_codex_mcp.pending_interactions import (
     build_response_for_answer,
     default_response_for_method,
 )
-from openclaw_codex_mcp.prompt_dedup import normalize_prompt, prompt_hash, prompt_similarity
-from openclaw_codex_mcp.protocol import call_tool_result
-from openclaw_codex_mcp.search import build_fts_query
-from openclaw_codex_mcp.server import StdioMcpServer
-from openclaw_codex_mcp.storage import McpStorage
-from openclaw_codex_mcp.tools import (
+from codex_control_plane_mcp.prompt_dedup import normalize_prompt, prompt_hash, prompt_similarity
+from codex_control_plane_mcp.protocol import call_tool_result
+from codex_control_plane_mcp.search import build_fts_query
+from codex_control_plane_mcp.server import StdioMcpServer
+from codex_control_plane_mcp.storage import McpStorage
+from codex_control_plane_mcp.tools import (
     COMPATIBILITY_TOOLS,
     CONTRACT_VERSION,
-    STABLE_OPENCLAW_TOOLS,
+    STABLE_TOOLS,
     TOOLS,
     ToolService,
     _approval_policy_for_send,
@@ -47,7 +47,7 @@ from openclaw_codex_mcp.tools import (
     _split_selected_messages,
     _tool_surface_hash,
 )
-from openclaw_codex_mcp.turn_tracker import TurnTracker
+from codex_control_plane_mcp.turn_tracker import TurnTracker
 
 
 def _write_transcript(path: Path, thread_id: str, project: Path, messages: list[tuple[str, str]], extra_rows: list[dict] | None = None) -> None:

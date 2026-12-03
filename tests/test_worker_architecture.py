@@ -7,10 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from openclaw_codex_mcp.catalog import project_id_for_path
-from openclaw_codex_mcp.agent_safe_redactor import AgentSafeRedactor
-from openclaw_codex_mcp.tools import ToolService
-from openclaw_codex_mcp.worker import CentralWorker
+from codex_control_plane_mcp.catalog import project_id_for_path
+from codex_control_plane_mcp.agent_safe_redactor import AgentSafeRedactor
+from codex_control_plane_mcp.tools import ToolService
+from codex_control_plane_mcp.worker import CentralWorker
 
 from .helpers import FakeAppServer, _search_service_config
 
@@ -45,6 +45,55 @@ class CentralWorkerArchitectureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("waiting_for_worker", result["queueState"]["queuedReason"])
             self.assertEqual("queued", status["status"])
             self.assertEqual([], fake.turn_start_calls)
+
+    async def test_inherited_operations_require_matching_worker_and_use_write_lock(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "Project"
+            project.mkdir()
+            state_db = root / ".codex" / "state_5.sqlite"
+            config = _search_service_config(root, state_db)
+            config.execution_mode = "client"
+            config.inherit_permissions = True
+            client = ToolService(config)
+            legacy = ToolService(_search_service_config(root, state_db))
+            worker_config = _search_service_config(root, state_db)
+            worker_config.execution_mode = "worker"
+            worker_config.inherit_permissions = True
+            worker_service = ToolService(worker_config)
+            fake = FakeAppServer(worker_service.storage, first_message=None)
+            worker_service._app_server = fake  # type: ignore[assignment]
+            try:
+                project_id = project_id_for_path(str(project))
+                submitted = await client.call(
+                    "codex_submit_task",
+                    {
+                        "operation_type": "start_chat",
+                        "project_id": project_id,
+                        "message": "start a Codex-managed turn",
+                        "sandbox": "read-only",
+                        "approval_policy": "never",
+                    },
+                )
+                operation_id = submitted["operationId"]
+                request = json.loads(client.storage.get_operation(operation_id)["request_json"])
+                self.assertNotIn("sandbox", request)
+                self.assertNotIn("approval_policy", request)
+
+                # A legacy worker must not pick up an operation submitted in inherit mode.
+                await CentralWorker(legacy)._schedule_startable_operations()
+                self.assertEqual("queued", client.storage.get_operation(operation_id)["status"])
+
+                await CentralWorker(worker_service)._schedule_startable_operations()
+                await _wait_for_turn_starts(fake, expected=1)
+                self.assertIsNone(fake.turn_start_calls[0]["sandbox_policy"])
+                self.assertIsNone(fake.turn_start_calls[0]["approval_policy"])
+                locks = client.storage.list_resource_locks(operation_id=operation_id)
+                self.assertIn(f"project:{project_id}:write", {lock["lock_key"] for lock in locks})
+            finally:
+                await worker_service.close()
+                await legacy.close()
+                await client.close()
 
     async def test_queued_operation_reports_worker_config_fingerprint_mismatch(self) -> None:
         with TemporaryDirectory() as tmp:

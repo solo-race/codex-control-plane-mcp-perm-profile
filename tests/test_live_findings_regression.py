@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from openclaw_codex_mcp.agent_safe_redactor import AgentSafeRedactor
+from codex_control_plane_mcp.agent_safe_redactor import AgentSafeRedactor
 
 from tests.helpers import *
 

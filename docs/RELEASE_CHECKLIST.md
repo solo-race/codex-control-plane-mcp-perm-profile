@@ -30,7 +30,7 @@ Run from the repository root:
 
 ```powershell
 python -m pytest -q
-python -m compileall -q openclaw_codex_mcp codex_control_plane_mcp tests scripts
+python -m compileall -q codex_control_plane_mcp tests scripts
 python -m build
 git diff --check
 ```
@@ -109,6 +109,15 @@ Expected live checks:
 - repair dry-run does not change state
 - safe restart runs only when active work is zero
 
+For a permission inheritance release check, enable
+`CODEX_MCP_PERMISSION_MODE=inherit` and use two allowed test repositories with
+different Codex permission profiles. Verify the effective profile for a new
+session in each repository, then resume each session after an app-server restart
+and start another turn. Use disposable repositories and verify both an allowed
+and a denied write with sandboxed turn tools, not the host shell RPC. Record
+the Codex version and the new-session, resume, and write results separately.
+Passing the protocol regression tests does not complete this live check.
+
 ## Reconnect probe
 
 After an MCP client reconnects, call:
@@ -155,7 +164,7 @@ py -m venv .venv-release
 .\.venv-release\Scripts\Activate.ps1
 $wheel = Get-ChildItem -LiteralPath .\dist -Filter "codex_control_plane_mcp-*-py3-none-any.whl" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 python -m pip install $($wheel.FullName)
-python -c "import codex_control_plane_mcp, openclaw_codex_mcp; print(codex_control_plane_mcp.__version__, openclaw_codex_mcp.__version__)"
+python -c "import codex_control_plane_mcp; print(codex_control_plane_mcp.__version__)"
 codex-control-plane-mcp-hooks status --codex-home .\tmp-codex-home
 codex-control-plane-mcp-admin print-config
 ```
@@ -169,7 +178,7 @@ verification instead of expecting a long `--help` screen.
 - CI is green on the release commit
 - README quickstart works on a clean checkout
 - repository URL is `https://github.com/aresyn/codex-control-plane-mcp`
-- GitHub topics are configured: `mcp`, `model-context-protocol`, `openai-codex`, `codex-desktop`, `agent-tools`, `python`, `openclaw`
+- GitHub topics are configured: `mcp`, `model-context-protocol`, `openai-codex`, `codex-desktop`, `agent-tools`, `python`
 - release notes mention Windows/Codex Desktop as the full live target
 
 ## Troubleshooting

@@ -52,7 +52,7 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual("all_terms", all_terms.match_mode)
         self.assertEqual('"alpha" "beta"', all_terms.fts_query)
         self.assertEqual('"alpha" OR "beta"', any_term.fts_query)
-        self.assertEqual('"__openclaw_no_terms__"', punctuation.fts_query)
+        self.assertEqual('"__codex_mcp_no_terms__"', punctuation.fts_query)
 
     def test_project_cache_upsert_deduplicates_by_path(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -61,9 +61,9 @@ class McpDefinitionTests(unittest.TestCase):
             try:
                 base = {
                     "project_id": "registry-id",
-                    "name": "OpenClaw",
-                    "path": "D:\\CodexProjects\\OpenClaw",
-                    "normalized_path_key": "d:/codexprojects/openclaw",
+                    "name": "SampleProject",
+                    "path": "D:\\CodexProjects\\SampleProject",
+                    "normalized_path_key": "d:/codexprojects/sampleproject",
                     "created_at": None,
                     "last_activity_at": None,
                     "source": "mixed",
@@ -74,7 +74,7 @@ class McpDefinitionTests(unittest.TestCase):
                     {
                         **base,
                         "project_id": "computed-id",
-                        "name": "OpenClaw updated",
+                        "name": "SampleProject updated",
                         "source": "sqlite",
                         "updated_at": "2026-05-25T00:01:00+00:00",
                     }
@@ -84,7 +84,7 @@ class McpDefinitionTests(unittest.TestCase):
                 rows = storage.connection.execute("SELECT project_id, name, source FROM projects").fetchall()
                 self.assertEqual(1, len(rows))
                 self.assertEqual("registry-id", rows[0]["project_id"])
-                self.assertEqual("OpenClaw updated", rows[0]["name"])
+                self.assertEqual("SampleProject updated", rows[0]["name"])
                 self.assertEqual("sqlite", rows[0]["source"])
             finally:
                 storage.close()
@@ -402,7 +402,7 @@ class McpDefinitionTests(unittest.TestCase):
     def test_kb_history_drives_project_search_status_and_get_chat(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            project = root / "OpenClaw"
+            project = root / "SampleProject"
             project.mkdir()
             kb_root = root / "kb_history" / "projects"
             _write_kb_turn(
@@ -499,7 +499,7 @@ class McpDefinitionTests(unittest.TestCase):
     def test_get_chat_returns_summary_and_latest_raw_tail(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            project = root / "OpenClaw"
+            project = root / "SampleProject"
             project.mkdir()
             codex_home = root / ".codex"
             sessions = codex_home / "sessions"
@@ -572,7 +572,7 @@ class McpDefinitionTests(unittest.TestCase):
     def test_get_chat_tail_cap_and_items_default(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            project = root / "OpenClaw"
+            project = root / "SampleProject"
             project.mkdir()
             codex_home = root / ".codex"
             sessions = codex_home / "sessions"
@@ -625,7 +625,7 @@ class McpDefinitionTests(unittest.TestCase):
     def test_get_chat_status_is_lightweight(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            project = root / "OpenClaw"
+            project = root / "SampleProject"
             project.mkdir()
             codex_home = root / ".codex"
             sessions = codex_home / "sessions"
@@ -667,7 +667,7 @@ class McpDefinitionTests(unittest.TestCase):
             self.assertEqual(0, result["budget"]["deepseek_calls"])
 
     def test_split_selected_messages_expands_tail_to_previous_user(self) -> None:
-        from openclaw_codex_mcp.models import TranscriptMessage
+        from codex_control_plane_mcp.models import TranscriptMessage
 
         def message(role: str, text: str, line: int) -> TranscriptMessage:
             return TranscriptMessage(

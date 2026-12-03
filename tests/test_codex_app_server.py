@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from tests.helpers import *
 
-from openclaw_codex_mcp.codex_app_server import CodexAppServerClient
+from codex_control_plane_mcp.codex_app_server import CodexAppServerClient
 
 
 class _FakeProcess:
@@ -39,6 +39,41 @@ class _FakeStdin:
 
 
 class CodexAppServerClientTests(unittest.TestCase):
+    def test_inherit_omits_permission_overrides_from_thread_and_turn_requests(self) -> None:
+        async def scenario(root: Path) -> None:
+            config = ServerConfig.load(root)
+            self.assertTrue(config.inherit_permissions)
+            client = CodexAppServerClient(config, McpStorage(root / "mcp.sqlite"))
+            request = AsyncMock(return_value={})
+            with patch.object(client, "request", request):
+                for cwd in (str(root / "repo-a"), str(root / "repo-b")):
+                    overrides = {"approval_policy": "never", "sandbox_policy": {"type": "workspaceWrite"}}
+                    settings = {"model": "test-model", "effort": "high", "summary": "auto"}
+                    await client.thread_start(cwd=cwd, **overrides, **settings)
+                    await client.thread_resume("thread-id", cwd)
+                    await client.turn_start(thread_id="thread-id", input_items=[], cwd=cwd, **overrides, **settings)
+                    await client.thread_fork(
+                        thread_id="thread-id",
+                        cwd=cwd,
+                        approval_policy="never",
+                        sandbox="workspace-write",
+                        config={"sandbox_workspace_write.network_access": True, "default_permissions": "other"},
+                    )
+                    self.assertEqual(
+                        ["thread/start", "thread/resume", "turn/start", "thread/fork"],
+                        [call.args[0] for call in request.await_args_list[-4:]],
+                    )
+                    for call in request.await_args_list[-4:]:
+                        params = call.args[1]
+                        self.assertEqual(cwd, params["cwd"])
+                        self.assertTrue(
+                            {"sandbox", "sandboxPolicy", "permissions", "approvalPolicy", "config"}.isdisjoint(params),
+                            params,
+                        )
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"CODEX_MCP_PERMISSION_MODE": "inherit"}):
+            asyncio.run(scenario(Path(tmp)))
+
     def test_start_passes_configured_codex_home_to_app_server_env(self) -> None:
         async def scenario() -> tuple[dict, dict]:
             with TemporaryDirectory() as tmp:

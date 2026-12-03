@@ -151,6 +151,22 @@ $env:CODEX_ALLOWED_ROOTS = "C:\\Users\\you\\Projects"
 codex-control-plane-mcp-worker
 ```
 
+## Native permission inheritance
+
+To let Codex resolve permissions for each repository, add the following entry
+to the server's `env` map:
+
+```json
+{
+  "CODEX_MCP_PERMISSION_MODE": "inherit"
+}
+```
+
+In central worker mode, also set
+`$env:CODEX_MCP_PERMISSION_MODE = "inherit"` before starting the worker.
+Keep the existing `CODEX_ALLOWED_ROOTS` allowlist. Configure permission profiles
+in Codex, not in the MCP client.
+
 ## Admin helper
 
 ```powershell

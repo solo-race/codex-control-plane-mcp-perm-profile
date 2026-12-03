@@ -72,7 +72,7 @@ def default_mcp_env(*, execution_mode: str = "client", allowed_roots: list[str] 
     return env
 
 
-def local_mcp_entry_env(server_name: str = "openclaw-codex") -> dict[str, str]:
+def local_mcp_entry_env(server_name: str = "codex-control-plane-mcp") -> dict[str, str]:
     config_path = REPO_ROOT / ".codex" / "config.toml"
     try:
         payload = tomllib.loads(config_path.read_text(encoding="utf-8"))

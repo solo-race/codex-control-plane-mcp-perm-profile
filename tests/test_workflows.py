@@ -306,6 +306,45 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual({"type": "workspaceWrite"}, turn_start_calls[0]["sandbox_policy"])
         self.assertEqual("on-request", turn_start_calls[0]["approval_policy"])
 
+    def test_plan_workflow_inherits_permissions_without_a_sandbox_floor(self) -> None:
+        async def scenario() -> None:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                project = root / "Project"
+                project.mkdir()
+                config = _search_service_config(root, root / ".codex" / "state_5.sqlite")
+                config.inherit_permissions = True
+                config.default_approval_policy = "never"
+                service = ToolService(config)
+                fake = FakeAppServer(service.storage, first_message=None)
+                service._app_server = fake  # type: ignore[assignment]
+                try:
+                    started = await service.codex_start_plan_workflow(
+                        {
+                            "project_id": project_id_for_path(str(project)),
+                            "message": "prepare a plan",
+                            "sandbox": "read-only",
+                            "approval_policy": "on-request",
+                        }
+                    )
+                    for _ in range(50):
+                        if fake.turn_start_calls:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual("codex", started["runtimePolicy"]["source"])
+                    self.assertFalse(started["runtimePolicyAdjusted"])
+                    self.assertIsNone(started["effectiveSandbox"])
+                    self.assertEqual(1, len(fake.thread_start_calls))
+                    self.assertEqual(1, len(fake.turn_start_calls))
+                    for call in (*fake.thread_start_calls, *fake.turn_start_calls):
+                        self.assertIsNone(call["sandbox_policy"])
+                        self.assertIsNone(call["approval_policy"])
+                    self.assertEqual("plan", fake.turn_start_calls[0]["collaboration_mode"]["mode"])
+                finally:
+                    await service.close()
+
+        asyncio.run(scenario())
+
     def test_plan_workflow_respects_configured_danger_full_access_default(self) -> None:
         async def scenario() -> tuple[dict, list[dict]]:
             with TemporaryDirectory() as tmp:

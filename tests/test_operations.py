@@ -424,7 +424,7 @@ class McpDefinitionTests(unittest.TestCase):
 
         self.assertIsNotNone(waiting)
         self.assertEqual("waiting_for_approval", waiting["status"])
-        self.assertEqual("Waiting for OpenClaw response.", waiting["lastError"])
+        self.assertEqual("Waiting for MCP client response.", waiting["lastError"])
         self.assertIsNotNone(resumed)
         self.assertEqual("running", resumed["status"])
         self.assertIsNone(resumed["lastError"])
@@ -730,7 +730,7 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertIsNone(result["finalMessage"])
         self.assertEqual(["live assistant"], [item["text"] for item in result["last_messages"]])
 
-    def test_app_server_request_waits_for_openclaw_answer(self) -> None:
+    def test_app_server_request_waits_for_mcp_client_answer(self) -> None:
         async def scenario() -> tuple[list[tuple[object, dict]], dict]:
             with TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -751,7 +751,7 @@ class McpDefinitionTests(unittest.TestCase):
                     project_path=str(root),
                     process_generation=1,
                 )
-                from openclaw_codex_mcp.codex_app_server import CodexAppServerClient
+                from codex_control_plane_mcp.codex_app_server import CodexAppServerClient
 
                 real_client = CodexAppServerClient(config, service.storage)
                 real_client.process_generation = 1

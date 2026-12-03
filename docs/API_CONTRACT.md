@@ -20,10 +20,10 @@ MCP `tools[]` array. If a client library drops those top-level fields, call
 
 ## MCP protocol
 
-- Server entrypoint: `python -m codex_control_plane_mcp.server`
+- Server entrypoint: `codex-control-plane-mcp` (or `python -m codex_control_plane_mcp.server`)
 - Hook installer entrypoint: `codex-control-plane-mcp-hooks`
 - Admin helper entrypoint: `codex-control-plane-mcp-admin`
-- Legacy aliases: `openclaw-codex-mcp`, `openclaw-codex-mcp-hooks`
+- Worker entrypoint: `codex-control-plane-mcp-worker`
 - Transport: MCP JSON-RPC over stdio
 - `stdout`: JSON-RPC frames only
 - Diagnostics/logs: file-only, default `logs/server.log`
@@ -113,9 +113,10 @@ count and hash. Runtime and turn token usage is coarse. Raw audit data is only
 available through `codex_get_diagnostic_logs(include_payload=true)`, and that
 payload is still secret-redacted.
 
-## Write policy defaults
+## Write policy
 
-Server-level default write policy is configured by environment/config:
+Unless permission inheritance is enabled, server-level default write policy is
+configured by environment/config:
 
 - `CODEX_MCP_DEFAULT_SANDBOX`, default `read-only`
 - `CODEX_MCP_DEFAULT_APPROVAL_POLICY`, default `on-request`
@@ -131,6 +132,22 @@ MCP sends `workspace-write` to app-server instead. Status output includes
 `requestedSandbox`, `effectiveSandbox`, `runtimePolicyAdjusted`, and
 `runtimePolicy` so clients can audit the adjustment. Non-plan write operations
 keep normal sandbox semantics.
+
+### Native permission inheritance
+
+`CODEX_MCP_PERMISSION_MODE=inherit` opts into Codex App Server permission
+resolution. MCP does not send `sandbox`, `sandboxPolicy`, `permissions`, or
+`approvalPolicy` on `thread/start`, `thread/resume`, or `turn/start`. The
+app server resolves permissions for the working directory, Codex configuration,
+and session history. MCP neither selects a named permissions profile nor maps
+repositories to profiles. Its existing project authorization still applies.
+
+MCP still accepts the existing policy inputs for clients, but neither
+`sandbox` nor `approval_policy` overrides Codex permissions in this mode.
+The MCP write defaults and Plan Mode sandbox floor do not apply. A null
+effective policy in an MCP response means MCP did not set an override, not
+that the Codex session is unrestricted. The submitting MCP server and worker
+must use the same mode; finish queued work before switching.
 
 ## Execution modes and central worker
 
@@ -209,7 +226,7 @@ returns a compact command envelope; request the full result only with
 
 The repository includes `scripts/external_mcp_client.py` for local development
 and release checks. It is not a public MCP tool. It is a standalone client that
-talks to this server through the same MCP protocol used by OpenClaw and Hermes.
+talks to this server over the standard MCP protocol.
 
 The daemon mode keeps one MCP stdio subprocess alive:
 
@@ -311,7 +328,9 @@ Inputs specific to `fork_thread`:
 - `model`: optional model override.
 - `approval_policy`: optional approval policy for the fork and first turn.
 - `sandbox`: optional sandbox mode for the fork and first turn.
-- `fork_config`: optional object passed to app-server as `config`.
+- `fork_config`: optional object passed to app-server as `config`. It is not
+  forwarded in inherit mode because free-form Codex config can override
+  permissions.
 - `ephemeral`: default `false`.
 
 Status payloads for `fork_thread` include normal operation fields plus:
@@ -384,7 +403,7 @@ destructive action and needs a separate confirmation and threat model.
 3. Approve with `codex_approve_plan` only after the plan is valid for the task.
 4. Poll the same workflow until the final report is ready.
 
-Plan Mode never starts as `read-only`. If the caller passes `read-only`, or the
+With MCP-managed policy, if the Plan Mode caller passes `read-only`, or the
 server default is `read-only`, MCP raises the effective sandbox to
 `workspace-write`. More permissive values are passed through. The workflow ack
 and later status include:
@@ -454,8 +473,8 @@ plan hash without starting execution. It is idempotent for the same workflow and
 candidate hash. After adoption, poll `codex_get_workflow_status` again and use
 the normal approve path.
 
-When a workflow has already failed or become orphaned because of a bad runtime
-policy, use `codex_repair_issue` with
+When a workflow using MCP-managed policy has already failed or become orphaned
+because of a bad runtime policy, use `codex_repair_issue` with
 `action="retry_workflow_with_runtime_policy"`. The action defaults to
 `dry_run=true`.
 
@@ -853,7 +872,7 @@ Result fields:
 - `pollRecommended=false`.
 
 Preflight does not replace `codex_get_runtime_capabilities`; it combines the
-parts OpenClaw needs before a concrete project run.
+checks an MCP client needs before starting a project run.
 
 ## Agent guidance
 
@@ -876,7 +895,7 @@ may include these additive fields:
 - `no_action`
 
 `agentGuidance.instructions` is the preferred automation contract for
-OpenClaw/Hermes. Each instruction includes a `kind`, optional `toolName`,
+MCP clients. Each instruction includes a `kind`, optional `toolName`,
 redacted `arguments`, `reason`, `expectedOutcome`, `risk`, `dryRunFirst`,
 `requiresHuman`, `stopIf`, and `continueIf`.
 
@@ -900,8 +919,9 @@ Known guidance rules:
 - active duplicate prompt: poll the existing operation;
 - `CODEX_TIMEOUT` with a `client_request_id`: poll first, then retry only with
   the same id if needed;
-- failed Plan Mode with sandbox evidence: run
-  `retry_workflow_with_runtime_policy` as dry run first;
+- failed Plan Mode with sandbox evidence: check the Codex configuration in
+  inheritance mode, or run `retry_workflow_with_runtime_policy` as a dry run
+  first with MCP-managed policy;
 - app-server unavailable while turns are active: collect diagnostics before
   restart;
 - pending interaction: answer or expire it, do not restart the turn;

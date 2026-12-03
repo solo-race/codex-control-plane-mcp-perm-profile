@@ -7,7 +7,7 @@ class HookHistoryTests(unittest.TestCase):
     def test_hook_payload_records_redacted_idempotent_sqlite_history(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            project = root / "OpenClaw"
+            project = root / "SampleProject"
             project.mkdir()
             state_db = root / "mcp.sqlite"
             user_payload = {
@@ -68,11 +68,13 @@ class HookHistoryTests(unittest.TestCase):
             state_db = Path(tmp) / "mcp.sqlite"
 
             installed = install_hooks(codex_home=codex_home, state_db=state_db)
+            repeated = install_hooks(codex_home=codex_home, state_db=state_db)
             status = hook_status(codex_home=codex_home)
             removed = uninstall_hooks(codex_home=codex_home)
             payload = json.loads(hooks_json.read_text(encoding="utf-8"))
 
             self.assertTrue(installed["ok"])
+            self.assertFalse(repeated["changed"])
             self.assertTrue(status["installed"])
             self.assertGreaterEqual(len(list(codex_home.glob("hooks.json.codex-control-plane-backup-*"))), 1)
             self.assertGreaterEqual(removed["removedHandlers"], 5)
@@ -98,37 +100,10 @@ class HookHistoryTests(unittest.TestCase):
         self.assertEqual(expected, config["stateDb"])
         self.assertTrue(Path(config["stateDb"]).is_absolute())
 
-    def test_hook_installer_upgrades_legacy_hook_marker(self) -> None:
-        with TemporaryDirectory() as tmp:
-            codex_home = Path(tmp) / ".codex"
-            codex_home.mkdir()
-            hooks_json = codex_home / "hooks.json"
-            legacy_command = f"{sys.executable} -m openclaw_codex_mcp.hooks.codex_sqlite_journal --config legacy.json"
-            hooks_json.write_text(
-                json.dumps(
-                    {
-                        "hooks": {
-                            "UserPromptSubmit": [
-                                {"hooks": [{"type": "command", "command": legacy_command, "timeout": 30}]}
-                            ]
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            installed = install_hooks(codex_home=codex_home, state_db=Path(tmp) / "mcp.sqlite")
-            payload = json.loads(hooks_json.read_text(encoding="utf-8"))
-            command = payload["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-
-        self.assertTrue(installed["changed"])
-        self.assertIn("codex_control_plane_mcp.hooks.codex_sqlite_journal", command)
-        self.assertNotIn("openclaw_codex_mcp.hooks.codex_sqlite_journal", command)
-
     def test_hook_history_drives_project_search_status_get_chat_and_turn_status(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            project = root / "OpenClaw"
+            project = root / "SampleProject"
             project.mkdir()
             config = _search_service_config(root, root / ".codex" / "state_5.sqlite")
             record_payload(

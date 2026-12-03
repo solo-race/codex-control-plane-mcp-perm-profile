@@ -24,9 +24,8 @@ durable worker, которым MCP-клиент может управлять б
 app-server, создание threads и turns, retry safety, защиту от дублей, Plan Mode,
 approvals, локальную историю, диагностику и repair.
 
-OpenClaw и Hermes остаются основными сценариями, но сервер подходит любому
-локальному orchestrator, которому нужно запускать долгие задачи Codex Desktop и
-не держать MCP-вызов открытым часами.
+Сервер подходит локальным orchestrators, которым нужно запускать долгие задачи
+Codex Desktop и не держать MCP-вызов открытым часами.
 
 ## Коротко
 
@@ -77,9 +76,9 @@ MCP client / orchestrator
 
 - используйте `read-only` для недоверенных репозиториев;
 - используйте `on-request` approval при проверке новых workflows;
-- Plan Mode никогда не запускается в `read-only`. Если клиент запросил
-  `read-only`, MCP повышает sandbox до `workspace-write` и показывает это в
-  status output;
+- если разрешениями управляет MCP, он повышает sandbox Plan Mode с
+  `read-only` до `workspace-write` и показывает это в статусе. В режиме
+  наследования разрешений этого не происходит;
 - держите `state/`, `logs/`, `.env` и `.codex/` приватными.
 
 ## Что умеет сервер
@@ -92,8 +91,9 @@ MCP client / orchestrator
 - Durable `turn/steer`, чтобы добавить контекст в активный turn без второго turn.
 - Durable `thread/fork`, чтобы ответвить существующий thread, с первым сообщением или без него.
 - Plan Mode workflows: план, polling, approve, execution, финальный отчет.
-- Runtime floor для Plan Mode: `workspace-write`. Если MCP повысил
-  `read-only`, статус содержит `runtimePolicyAdjusted`.
+- Runtime floor для Plan Mode при управлении разрешениями из MCP:
+  `workspace-write`. Если MCP повысил `read-only`, статус содержит
+  `runtimePolicyAdjusted`.
 - Code review workflows через app-server `review/start`, polling и сохранение итогового отчета.
 - Structured final reports через `output_schema`.
 - Thread lifecycle tools для archive, unarchive и pollable compaction.
@@ -174,19 +174,16 @@ codex-control-plane-mcp
 py -m codex_control_plane_mcp.server
 ```
 
-Старые команды `openclaw-codex-mcp` и `openclaw-codex-mcp-hooks` остаются
-compatibility aliases на одну release line.
-
 ## Центральный worker mode
 
 `inline` остается режимом по умолчанию: один MCP-процесс может и принимать, и
-исполнять операции. Для OpenClaw, Hermes и любых сценариев с несколькими
-MCP-клиентами лучше включить центральный worker.
+исполнять операции. Для сценариев с несколькими MCP-клиентами лучше включить
+центральный worker.
 
 Рекомендуемая локальная схема:
 
 - все MCP clients используют общий `CODEX_HOME` и общий `CODEX_MCP_STATE_DB`;
-- entries OpenClaw gateway запускаются с `CODEX_MCP_EXECUTION_MODE=client`;
+- MCP-клиенты запускаются с `CODEX_MCP_EXECUTION_MODE=client`;
 - один долгоживущий `codex-control-plane-mcp-worker` владеет
   `codex-app-server`, leases, slots и resource locks;
 - clients вызывают `codex_submit_task` и читают status. Они не исполняют queued
@@ -265,6 +262,9 @@ Installer делает backup `~/.codex/hooks.json`, мержит свои handl
 видимый progress text агента, финальные ответы и turn status в MCP state DB.
 Tool calls и command outputs по умолчанию не записываются. После установки или
 изменения hooks перезапустите Codex.
+
+Если при обновлении в `hooks.json` остались обработчики журнала со старым
+именем пакета, удалите эти обработчики перед повторной установкой.
 
 Для turns, запущенных через `codex-app-server`, сервер дополнительно зеркалирует
 принятый prompt, видимые assistant messages и turn status в ту же SQLite history.
@@ -394,11 +394,12 @@ codex_get_workflow_status(workflowId)
   -> finalReport
 ```
 
-У Plan Mode есть нижняя граница runtime policy. Общий публичный default остается
-безопасным: `read-only` и `on-request`. Но на Windows Plan Mode нужен writable
-workspace. Если вызов или server default дают `read-only`, MCP передает в
+Когда разрешениями управляет MCP, у Plan Mode есть нижняя граница runtime
+policy. Общий default: `read-only` и `on-request`. Но на Windows Plan Mode нужен
+writable workspace. Если вызов или server default дают `read-only`, MCP передает в
 `codex-app-server` режим `workspace-write` и возвращает `requestedSandbox`,
 `effectiveSandbox` и `runtimePolicyAdjusted` в workflow и operation status.
+В режиме наследования разрешения определяет Codex, а MCP их не повышает.
 
 Передать цель workflow в Codex Desktop, если клиент явно ее задал:
 
@@ -464,7 +465,7 @@ loop. Агент должен сначала выполнить `agentGuidance.i
 человека. После timeout нельзя придумывать новый `client_request_id`, если
 guidance явно не говорит стартовать replacement workflow.
 
-Для сломанного Plan Mode workflow используйте
+Для сломанного Plan Mode workflow с разрешениями, заданными через MCP, используйте
 `retry_workflow_with_runtime_policy`. Action создает новый workflow с выбранными
 sandbox и approval policy, связывает его со старым через `workflowRetryState` и
 не пытается оживить старый terminal turn.
@@ -487,7 +488,7 @@ sandbox и approval policy, связывает его со старым чере
 scheduling intent, input item state, hash output schema, resource keys и hash
 текстовых полей. Полного prompt, instructions, raw title, raw image URL/path,
 точных token counts, raw command output и приватных путей там нет. Исходный
-текст задачи OpenClaw должен хранить в своем state, а для сопоставления
+текст задачи MCP-клиент должен хранить в своем state, а для сопоставления
 использовать `requestSummary.*.sha256`.
 
 `codex_get_queue_status` рекомендует `wait_for_worker_slot` только когда есть
@@ -649,8 +650,7 @@ idempotency, признак passive read и `mayStartTurn`. Если клиен�
 ## Конфигурация
 
 Конфигурация берется из environment variables или JSON-файла, указанного в
-`CODEX_CONTROL_PLANE_MCP_CONFIG`. Старое имя `OPENCLAW_CODEX_MCP_CONFIG`
-сохраняется как fallback.
+`CODEX_CONTROL_PLANE_MCP_CONFIG`.
 
 Основные переменные:
 
@@ -664,6 +664,7 @@ idempotency, признак passive read и `mayStartTurn`. Если клиен�
 - `CODEX_MCP_HOOK_HISTORY_MAX_TEXT_CHARS`: лимит записи одного hook-сообщения.
 - `CODEX_KB_HISTORY_PROJECTS_ROOT`: опциональный legacy-корень нормализованной KB history.
 - `CODEX_BINARY_PATH`: явный путь к Codex binary.
+- `CODEX_MCP_PERMISSION_MODE=inherit`: включить наследование разрешений Codex.
 - `CODEX_MCP_DEFAULT_SANDBOX`: default sandbox для write-операций. По умолчанию `read-only`.
 - `CODEX_MCP_DEFAULT_APPROVAL_POLICY`: default approval policy для write-операций. По умолчанию `on-request`.
 - `CODEX_MCP_DEFAULT_MODEL`: default Codex model для app-server.
@@ -681,7 +682,8 @@ idempotency, признак passive read и `mayStartTurn`. Если клиен�
 - `DEEPSEEK_ENV_PATH`: опциональный `.env` для DeepSeek summary settings.
 - `DEEPSEEK_SUMMARY_ENABLED`: включает или отключает remote summary calls.
 
-Write policy значения являются дефолтами, а не жесткими ограничениями.
+По умолчанию разрешениями управляет MCP. Значения write policy не являются
+жесткими ограничениями.
 MCP-клиент может переопределить `sandbox` или `approval_policy` в конкретном
 вызове, когда доверенному workflow нужен другой режим.
 
@@ -700,6 +702,25 @@ py -m codex_control_plane_mcp.server
 ```
 
 См. [examples/codex-control-plane-mcp.config.json](examples/codex-control-plane-mcp.config.json).
+
+### Наследование разрешений Codex
+
+Задайте `CODEX_MCP_PERMISSION_MODE=inherit` в окружении MCP-сервера. В режиме
+центрального worker задайте переменную и для MCP-сервера, и для worker.
+Перед сменой режима завершите задачи в очереди: по умолчанию worker не берет
+задачи, отправленные в другом режиме.
+
+При создании или возобновлении thread и запуске turn Control Plane не передает
+`sandbox`, `sandboxPolicy`, `permissions` или `approvalPolicy`. Codex App
+Server определяет разрешения по рабочему каталогу задачи, конфигурации Codex и
+истории сессии. Для разных репозиториев можно использовать разные профили:
+задавать глобальный профиль или сопоставлять репозитории с профилями в MCP не
+требуется. Действующий список разрешенных проектов MCP сохраняется.
+
+В этом режиме не действуют значения sandbox и approval по умолчанию в MCP,
+параметры вызова `sandbox` и `approval_policy` и нижняя граница sandbox для
+Plan Mode. Произвольный `fork_config` также не передается: он может
+переопределить конфигурацию Codex, включая разрешения. Настраивайте разрешения в Codex.
 
 ## Модель надежности
 
@@ -732,7 +753,7 @@ interactions. Terminal statuses явные. `unknown_after_app_server_exit` не
 
 ```powershell
 python -m pytest -q
-python -m compileall -q openclaw_codex_mcp codex_control_plane_mcp tests scripts
+python -m compileall -q codex_control_plane_mcp tests scripts
 git diff --check
 ```
 
@@ -808,4 +829,4 @@ uvx codex-control-plane-mcp
 `python`, `mcp`, `mcp-server`, `model-context-protocol`, `openai-codex`,
 `codex`, `codex-desktop`, `agent-tools`, `ai-agents`, `developer-tools`,
 `automation`, `orchestration`, `agentic-workflows`, `long-running-tasks`,
-`openclaw`, `hermes`, `hermes-agent`.
+`hermes`, `hermes-agent`.

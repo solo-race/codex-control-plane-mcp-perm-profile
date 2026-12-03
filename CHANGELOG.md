@@ -9,10 +9,17 @@ versioning after the public `0.1.0` release.
 
 ### Added
 
+- Opt-in native Codex permission inheritance with
+  `CODEX_MCP_PERMISSION_MODE=inherit`.
 - Return operator-provided MCP client instructions from the `initialize`
   response. The text is read from `CODEX_MCP_INSTRUCTIONS_FILE`, falling back to
   `~/.codex-control-plane/instructions.md`; nothing is sent when the file is
   missing or empty.
+
+### Removed
+
+- Remove the historical OpenClaw compatibility interfaces and keep the official
+  Codex Control Plane MCP package and commands.
 
 ## [0.2.1] - 2026-06-21
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from codex_control_plane_mcp import __version__
 from tests.helpers import *
 
@@ -17,7 +19,6 @@ class ConfigDefaultsTests(unittest.TestCase):
             "CODEX_MCP_DEFAULT_SANDBOX",
             "CODEX_MCP_DEFAULT_SANDBOX_POLICY",
             "CODEX_CONTROL_PLANE_MCP_CONFIG",
-            "OPENCLAW_CODEX_MCP_CONFIG",
             "DEEPSEEK_ENV_PATH",
         ]
         previous = {key: os.environ.get(key) for key in keys}
@@ -41,7 +42,7 @@ class ConfigDefaultsTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
-        source = Path("openclaw_codex_mcp/config.py").read_text(encoding="utf-8")
+        source = Path("codex_control_plane_mcp/config.py").read_text(encoding="utf-8")
         self.assertNotIn("C:\\Users\\", source)
         self.assertNotIn("D:\\", source)
 
@@ -51,7 +52,6 @@ class ConfigDefaultsTests(unittest.TestCase):
             "CODEX_MCP_DEFAULT_SANDBOX",
             "CODEX_MCP_DEFAULT_SANDBOX_POLICY",
             "CODEX_CONTROL_PLANE_MCP_CONFIG",
-            "OPENCLAW_CODEX_MCP_CONFIG",
         ]
         previous = {key: os.environ.get(key) for key in keys}
         try:
@@ -75,53 +75,31 @@ class ConfigDefaultsTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
-    def test_public_config_env_alias_wins_over_legacy_alias(self) -> None:
-        keys = ["CODEX_CONTROL_PLANE_MCP_CONFIG", "OPENCLAW_CODEX_MCP_CONFIG"]
-        previous = {key: os.environ.get(key) for key in keys}
-        try:
-            with TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                legacy = root / "legacy.json"
-                public = root / "public.json"
-                legacy.write_text(json.dumps({"projects_root": str(root / "legacy")}), encoding="utf-8")
-                public.write_text(json.dumps({"projects_root": str(root / "public")}), encoding="utf-8")
-                os.environ["OPENCLAW_CODEX_MCP_CONFIG"] = str(legacy)
-                os.environ["CODEX_CONTROL_PLANE_MCP_CONFIG"] = str(public)
-
+    def test_loads_control_plane_config_from_environment(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public = root / "public.json"
+            public.write_text(json.dumps({"projects_root": str(root / "public")}), encoding="utf-8")
+            with patch.dict(os.environ, {"CODEX_CONTROL_PLANE_MCP_CONFIG": str(public)}):
                 config = ServerConfig.load(root)
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
 
         self.assertEqual(root / "public", config.projects_root)
 
 
-class PackagingCompatibilityTests(unittest.TestCase):
-    def test_pyproject_exposes_public_and_legacy_console_scripts(self) -> None:
+class PackagingTests(unittest.TestCase):
+    def test_pyproject_exposes_only_the_four_control_plane_entry_points(self) -> None:
         pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-        scripts = pyproject["project"]["scripts"]
 
         self.assertEqual("codex-control-plane-mcp", pyproject["project"]["name"])
-        self.assertEqual("codex_control_plane_mcp.server:main", scripts["codex-control-plane-mcp"])
-        self.assertEqual("codex_control_plane_mcp.hook_installer:main", scripts["codex-control-plane-mcp-hooks"])
-        self.assertEqual("codex_control_plane_mcp.admin:main", scripts["codex-control-plane-mcp-admin"])
-        self.assertEqual("openclaw_codex_mcp.server:main", scripts["openclaw-codex-mcp"])
-        self.assertEqual("openclaw_codex_mcp.hook_installer:main", scripts["openclaw-codex-mcp-hooks"])
-
-    def test_public_shim_package_delegates_entrypoints(self) -> None:
-        import codex_control_plane_mcp
-        import codex_control_plane_mcp.hook_installer as public_hooks
-        import codex_control_plane_mcp.server as public_server
-        import openclaw_codex_mcp
-        import openclaw_codex_mcp.hook_installer as legacy_hooks
-        import openclaw_codex_mcp.server as legacy_server
-
-        self.assertEqual(openclaw_codex_mcp.__version__, codex_control_plane_mcp.__version__)
-        self.assertIs(public_server.main, legacy_server.main)
-        self.assertIs(public_hooks.main, legacy_hooks.main)
+        self.assertEqual(
+            {
+                "codex-control-plane-mcp": "codex_control_plane_mcp.server:main",
+                "codex-control-plane-mcp-hooks": "codex_control_plane_mcp.hook_installer:main",
+                "codex-control-plane-mcp-admin": "codex_control_plane_mcp.admin:main",
+                "codex-control-plane-mcp-worker": "codex_control_plane_mcp.worker:main",
+            },
+            pyproject["project"]["scripts"],
+        )
 
 
 class McpDefinitionTests(unittest.TestCase):
@@ -173,7 +151,7 @@ class McpDefinitionTests(unittest.TestCase):
         for tool in TOOLS:
             self.assertIn("outputSchema", tool)
             self.assertEqual(["ok"], tool["outputSchema"]["required"])
-            self.assertIn((tool.get("annotations") or {}).get("openclawContractGroup"), {"stable", "compatibility"})
+            self.assertIn((tool.get("annotations") or {}).get("contractGroup"), {"stable", "compatibility"})
             codex_mcp = (tool.get("annotations") or {}).get("codexMcp")
             self.assertIsInstance(codex_mcp, dict)
             self.assertIn(codex_mcp.get("role"), {"primary_write", "poll_status", "workflow", "diagnostics", "lifecycle", "compatibility", "read_only"})
@@ -182,8 +160,8 @@ class McpDefinitionTests(unittest.TestCase):
             self.assertIsInstance(codex_mcp.get("avoidWhen"), list)
             self.assertIsInstance(codex_mcp.get("passiveRead"), bool)
             self.assertIsInstance(codex_mcp.get("mayStartTurn"), bool)
-        self.assertEqual(set(), {tool["name"] for tool in TOOLS} - STABLE_OPENCLAW_TOOLS - COMPATIBILITY_TOOLS)
-        self.assertEqual(set(), STABLE_OPENCLAW_TOOLS & COMPATIBILITY_TOOLS)
+        self.assertEqual(set(), {tool["name"] for tool in TOOLS} - STABLE_TOOLS - COMPATIBILITY_TOOLS)
+        self.assertEqual(set(), STABLE_TOOLS & COMPATIBILITY_TOOLS)
         self.assertEqual(64, len(_tool_surface_hash()))
         self.assertTrue(by_name := {tool["name"]: tool for tool in TOOLS})
         self.assertFalse(by_name["codex_start_chat"]["annotations"]["codexMcp"]["preferred"])
@@ -227,12 +205,12 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual(0, start_schema["first_message_timeout_seconds"]["default"])
         self.assertEqual(300, start_schema["timeout_seconds"]["default"])
         self.assertEqual("on-request", start_schema["approval_policy"]["default"])
-        self.assertIn("ask_openclaw", start_schema["approval_policy"]["enum"])
+        self.assertNotIn("ask_openclaw", start_schema["approval_policy"]["enum"])
         self.assertIn("plan", start_schema["collaboration_mode"]["enum"])
         self.assertEqual("read-only", start_schema["sandbox"]["default"])
 
         self.assertEqual("on-request", send_schema["approval_policy"]["default"])
-        self.assertIn("ask_openclaw", send_schema["approval_policy"]["enum"])
+        self.assertNotIn("ask_openclaw", send_schema["approval_policy"]["enum"])
         self.assertIn("plan", send_schema["collaboration_mode"]["enum"])
         self.assertEqual("read-only", send_schema["sandbox"]["default"])
 

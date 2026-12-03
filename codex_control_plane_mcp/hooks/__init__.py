@@ -1,1 +1,1 @@
-"""Public hook module shims for Codex Control Plane MCP."""
+"""Bundled Codex hooks for Codex Control Plane MCP."""

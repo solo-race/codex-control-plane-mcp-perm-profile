@@ -35,7 +35,7 @@ jobs:
         run: python -m pytest -q
 
       - name: Compile
-        run: python -m compileall -q openclaw_codex_mcp codex_control_plane_mcp tests scripts
+        run: python -m compileall -q codex_control_plane_mcp tests scripts
 
       - name: MCP protocol smoke
         run: python scripts/mcp_live_smoke.py --scenario protocol

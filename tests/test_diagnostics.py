@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from tests.helpers import *
-from openclaw_codex_mcp.agent_guidance import build_guidance_for_payload, guard_key_for
+from codex_control_plane_mcp.agent_guidance import build_guidance_for_payload, guard_key_for
 
 
 class McpDefinitionTests(unittest.TestCase):
@@ -65,9 +65,9 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual("startup", version["recommendedStartupFlow"])
         self.assertEqual("codex_health_summary", version["recommendedStartupTool"])
         self.assertEqual("codex_submit_task", version["recommendedPrimaryWriteTool"])
-        self.assertEqual(len(STABLE_OPENCLAW_TOOLS), version["stableToolCount"])
+        self.assertEqual(len(STABLE_TOOLS), version["stableToolCount"])
         self.assertEqual(len(COMPATIBILITY_TOOLS), version["compatibilityToolCount"])
-        self.assertEqual(sorted(STABLE_OPENCLAW_TOOLS), version["stableTools"])
+        self.assertEqual(sorted(STABLE_TOOLS), version["stableTools"])
         self.assertEqual(sorted(COMPATIBILITY_TOOLS), version["compatibilityTools"])
         self.assertEqual(health["generatedAt"], version["generatedAt"])
         self.assertEqual("not_collected", health["runtimeCapabilities"]["status"])
@@ -223,11 +223,11 @@ class McpDefinitionTests(unittest.TestCase):
             log_path = root / "logs" / "server.log"
             log_path.parent.mkdir(parents=True)
             log_path.write_text(
-                "2026-05-25 00:00:00,000 ERROR pid=1 openclaw_codex_mcp.test: token=secret-value stdout closed\n",
+                "2026-05-25 00:00:00,000 ERROR pid=1 codex_control_plane_mcp.test: token=secret-value stdout closed\n",
                 encoding="utf-8",
             )
-            old_env = os.environ.get("OPENCLAW_CODEX_MCP_LOG")
-            os.environ["OPENCLAW_CODEX_MCP_LOG"] = str(log_path)
+            old_env = os.environ.get("CODEX_CONTROL_PLANE_MCP_LOG")
+            os.environ["CODEX_CONTROL_PLANE_MCP_LOG"] = str(log_path)
             service = ToolService(config)
             try:
                 tracker = TurnTracker(service.storage)
@@ -261,9 +261,9 @@ class McpDefinitionTests(unittest.TestCase):
             finally:
                 asyncio.run(service.close())
                 if old_env is None:
-                    os.environ.pop("OPENCLAW_CODEX_MCP_LOG", None)
+                    os.environ.pop("CODEX_CONTROL_PLANE_MCP_LOG", None)
                 else:
-                    os.environ["OPENCLAW_CODEX_MCP_LOG"] = old_env
+                    os.environ["CODEX_CONTROL_PLANE_MCP_LOG"] = old_env
 
         self.assertIn(diagnostics["overallStatus"], {"degraded", "broken"})
         self.assertTrue(any(item["name"] == "codex_binary" for item in diagnostics["checks"]))

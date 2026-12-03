@@ -6,18 +6,24 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openclaw_codex_mcp.catalog import ProjectChatCatalog
-from openclaw_codex_mcp.catalog import project_id_for_path
-from openclaw_codex_mcp.config import canonical_existing_path
-from openclaw_codex_mcp.config import ServerConfig
-from openclaw_codex_mcp.storage import McpStorage
+from codex_control_plane_mcp.catalog import ProjectChatCatalog
+from codex_control_plane_mcp.catalog import project_id_for_path
+from codex_control_plane_mcp.config import canonical_existing_path
+from codex_control_plane_mcp.config import ServerConfig
+from codex_control_plane_mcp.storage import McpStorage
 
 
 class CatalogTests(unittest.TestCase):
+    def test_project_ids_keep_the_persisted_namespace(self) -> None:
+        self.assertEqual(
+            "46f17e9a-a69a-5eef-bd8c-75d624d22904",
+            project_id_for_path("project-id-fixture"),
+        )
+
     def test_catalog_merges_state_and_transcript(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            project = root / "OpenClaw"
+            project = root / "SampleProject"
             project.mkdir()
             codex_home = root / ".codex"
             sessions = codex_home / "sessions"

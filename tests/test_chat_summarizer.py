@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from openclaw_codex_mcp.chat_summarizer import (
+from codex_control_plane_mcp.chat_summarizer import (
     chunk_text,
     filter_meaningful_messages_for_summary,
     limit_recent_messages_for_single_request,
@@ -13,9 +13,9 @@ from openclaw_codex_mcp.chat_summarizer import (
     split_before_latest_user,
     summarize_chat_history,
 )
-from openclaw_codex_mcp.config import ServerConfig
-from openclaw_codex_mcp.deepseek_client import load_deepseek_settings, read_dotenv
-from openclaw_codex_mcp.models import TranscriptMessage
+from codex_control_plane_mcp.config import ServerConfig
+from codex_control_plane_mcp.deepseek_client import load_deepseek_settings, read_dotenv
+from codex_control_plane_mcp.models import TranscriptMessage
 
 
 def msg(role: str, text: str, line: int, turn_id: str | None = None) -> TranscriptMessage:

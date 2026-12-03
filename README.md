@@ -27,9 +27,8 @@ The server handles the awkward parts that thin wrappers usually leave to the
 caller: app-server startup, thread and turn creation, retry safety, duplicate
 prompt protection, Plan Mode, approvals, local history, diagnostics, and repair.
 
-OpenClaw and Hermes are first-class clients, but the server is useful for any
-local orchestrator that needs Codex Desktop to do long-running work without
-holding one MCP call open for hours.
+The server is useful for local orchestrators that need Codex Desktop to do
+long-running work without holding one MCP call open for hours.
 
 ## The short version
 
@@ -80,9 +79,9 @@ Recommended first-run posture:
 
 - use `read-only` for untrusted repositories;
 - use `on-request` approval when testing new workflows;
-- Plan Mode never runs with a `read-only` sandbox. If a caller requests
-  `read-only`, MCP raises that turn to `workspace-write` and reports the
-  adjustment in status output;
+- when MCP manages the policy, it raises a Plan Mode `read-only` sandbox to
+  `workspace-write` and reports the adjustment. This does not happen in
+  [inheritance mode](#native-permission-inheritance);
 - keep `state/`, `logs/`, `.env`, and `.codex/` private.
 
 ## What it does
@@ -95,8 +94,8 @@ Recommended first-run posture:
 - Durable `turn/steer` for adding context to an active turn without creating a second turn.
 - Durable `thread/fork` for branching an existing thread, with or without an initial message.
 - Plan Mode workflows: start plan, poll, approve, execute, read final report.
-- Plan Mode runtime floor: `workspace-write`, with `runtimePolicyAdjusted` in
-  status when MCP raises a `read-only` request.
+- Plan Mode runtime floor under MCP-managed policy: `workspace-write`, with
+  `runtimePolicyAdjusted` in status when MCP raises a `read-only` request.
 - Code review workflows through app-server `review/start`, with polling and final report capture.
 - Structured final reports with `output_schema`.
 - Thread lifecycle tools for archive, unarchive, and pollable compaction.
@@ -181,19 +180,16 @@ Or run it as a module:
 py -m codex_control_plane_mcp.server
 ```
 
-The old `openclaw-codex-mcp` and `openclaw-codex-mcp-hooks` commands remain as
-compatibility aliases for one release line.
-
 ## Central worker mode
 
 The default `inline` mode is still the simplest setup: one MCP process can submit
-and execute operations. For OpenClaw, Hermes, or any setup with several MCP
-clients, use a central worker instead.
+and execute operations. For setups with several MCP clients, use a central
+worker instead.
 
 Recommended local shape:
 
 - every MCP client uses the same `CODEX_HOME` and `CODEX_MCP_STATE_DB`;
-- OpenClaw gateway entries run with `CODEX_MCP_EXECUTION_MODE=client`;
+- MCP client entries run with `CODEX_MCP_EXECUTION_MODE=client`;
 - one long-running `codex-control-plane-mcp-worker` process owns
   `codex-app-server`, leases, queue slots, and resource locks;
 - clients call `codex_submit_task`, then poll status. They do not execute queued
@@ -272,6 +268,9 @@ existing hooks, stores `stateDb` as an absolute path, and writes prompts, visibl
 agent progress text, final answers, and turn status into the MCP state DB. Tool
 calls and command outputs are not recorded by default. Restart Codex after
 installing or changing hooks.
+
+If upgrading from an installation whose journal hooks use the retired package
+name, remove those obsolete handlers from `hooks.json` before reinstalling.
 
 For turns launched through `codex-app-server`, the server mirrors the accepted
 prompt, visible assistant messages, and turn status into the same SQLite
@@ -399,12 +398,13 @@ codex_get_workflow_status(workflowId)
   -> finalReport
 ```
 
-Plan Mode has a runtime floor. The public default write policy is still
-`read-only` and `on-request`, but Plan Mode needs a writable workspace on
-Windows. If the caller or server default resolves to `read-only`, MCP sends
+When MCP manages the policy, Plan Mode has a runtime floor. The default write
+policy is `read-only` and `on-request`, but Plan Mode needs a writable workspace
+on Windows. If the caller or server default resolves to `read-only`, MCP sends
 `workspace-write` to `codex-app-server` and returns `requestedSandbox`,
 `effectiveSandbox`, and `runtimePolicyAdjusted` in workflow and operation
-status.
+status. In inheritance mode, Codex resolves the permissions and MCP does not
+raise them.
 
 Mirror a workflow goal into Codex Desktop when the client has one:
 
@@ -470,7 +470,7 @@ recovery, collect diagnostics, and ask a human. Do not create a new
 `client_request_id` after a timeout unless the guidance explicitly says to start
 a replacement workflow.
 
-For a broken Plan Mode workflow, use
+For a broken Plan Mode workflow with MCP-managed policy, use
 `retry_workflow_with_runtime_policy`. It creates a new workflow with the selected
 sandbox and approval policy, links it to the old workflow through
 `workflowRetryState`, and does not revive the old terminal turn.
@@ -652,8 +652,7 @@ library hides top-level `tools/list` fields, call
 ## Configuration
 
 Configuration can come from environment variables or from a JSON file referenced
-by `CODEX_CONTROL_PLANE_MCP_CONFIG`. The old `OPENCLAW_CODEX_MCP_CONFIG` name is
-still accepted as a fallback.
+by `CODEX_CONTROL_PLANE_MCP_CONFIG`.
 
 Common variables:
 
@@ -667,6 +666,8 @@ Common variables:
 - `CODEX_MCP_HOOK_HISTORY_MAX_TEXT_CHARS`: per-message hook capture limit.
 - `CODEX_KB_HISTORY_PROJECTS_ROOT`: optional legacy normalized KB history root.
 - `CODEX_BINARY_PATH`: optional explicit Codex binary path.
+- `CODEX_MCP_PERMISSION_MODE=inherit`: opt in to
+  [native permission inheritance](#native-permission-inheritance).
 - `CODEX_MCP_DEFAULT_SANDBOX`: default write sandbox. Defaults to `read-only`.
 - `CODEX_MCP_DEFAULT_APPROVAL_POLICY`: default write approval policy. Defaults to `on-request`.
 - `CODEX_MCP_DEFAULT_MODEL`: default Codex model passed to app-server.
@@ -684,9 +685,9 @@ Common variables:
 - `DEEPSEEK_ENV_PATH`: optional `.env` file for DeepSeek summary settings.
 - `DEEPSEEK_SUMMARY_ENABLED`: enables or disables remote summary calls.
 
-The write policy values are defaults, not hard limits. A client call can pass
-`sandbox` or `approval_policy` explicitly when a trusted workflow needs a
-different posture.
+When MCP manages the policy (the default), the write policy values are defaults,
+not hard limits. A client call can pass `sandbox` or `approval_policy` explicitly
+when a trusted workflow needs a different posture.
 
 Plan Mode is the exception to pure pass-through behavior: `read-only` is treated
 as too restrictive for Plan Mode on Windows and is raised to `workspace-write`.
@@ -702,6 +703,26 @@ py -m codex_control_plane_mcp.server
 ```
 
 See [examples/codex-control-plane-mcp.config.json](examples/codex-control-plane-mcp.config.json).
+
+### Native permission inheritance
+
+Set `CODEX_MCP_PERMISSION_MODE=inherit` in the MCP server environment. In
+central worker mode, set it for both the submitting MCP server and the worker.
+Finish any pending work before switching modes; workers do not claim queued
+operations from the other mode by default.
+
+The Control Plane omits `sandbox`, `sandboxPolicy`, `permissions`, and
+`approvalPolicy` when starting or resuming a thread or starting a turn.
+Codex App Server resolves the effective permissions from the task's working
+directory, Codex configuration, and session history. Repositories can use
+different profiles without selecting a global profile or maintaining a
+repository-to-profile map in MCP. The existing MCP project allowlist still
+applies.
+
+MCP sandbox and approval defaults, per-call `sandbox` and `approval_policy`
+overrides, and the Plan Mode sandbox floor do not apply in this mode. The
+free-form `fork_config` is also not forwarded because it can override Codex
+configuration, including permissions. Configure permissions in Codex instead.
 
 ## Reliability model
 
@@ -734,7 +755,7 @@ Fast local checks:
 
 ```powershell
 python -m pytest -q
-python -m compileall -q openclaw_codex_mcp codex_control_plane_mcp tests scripts
+python -m compileall -q codex_control_plane_mcp tests scripts
 git diff --check
 ```
 
@@ -810,4 +831,4 @@ Good GitHub topics for this repo:
 `python`, `mcp`, `mcp-server`, `model-context-protocol`, `openai-codex`,
 `codex`, `codex-desktop`, `agent-tools`, `ai-agents`, `developer-tools`,
 `automation`, `orchestration`, `agentic-workflows`, `long-running-tasks`,
-`openclaw`, `hermes`, `hermes-agent`.
+`hermes`, `hermes-agent`.

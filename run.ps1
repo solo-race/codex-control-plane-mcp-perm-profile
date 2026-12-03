@@ -5,7 +5,7 @@ Set-Location -LiteralPath $PSScriptRoot
 $logDir = Join-Path $PSScriptRoot "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
-if (-not $env:CODEX_CONTROL_PLANE_MCP_LOG -and -not $env:OPENCLAW_CODEX_MCP_LOG) {
+if (-not $env:CODEX_CONTROL_PLANE_MCP_LOG) {
     $env:CODEX_CONTROL_PLANE_MCP_LOG = Join-Path $logDir "server.log"
 }
 $env:PYTHONIOENCODING = "utf-8"
@@ -39,8 +39,7 @@ try {
     if (-not $pyCommand) {
         throw "Python launcher not found: py.exe/python.exe is not available in PATH or C:\Windows"
     }
-    $logPath = if ($env:CODEX_CONTROL_PLANE_MCP_LOG) { $env:CODEX_CONTROL_PLANE_MCP_LOG } else { $env:OPENCLAW_CODEX_MCP_LOG }
-    Write-WrapperLog "starting codex-control-plane-mcp root=$PSScriptRoot py=$($pyCommand.Source) log=$logPath"
+    Write-WrapperLog "starting codex-control-plane-mcp root=$PSScriptRoot py=$($pyCommand.Source) log=$env:CODEX_CONTROL_PLANE_MCP_LOG"
     $ErrorActionPreference = "Continue"
     & $pyCommand.Source -u -m codex_control_plane_mcp.server 2>> $stderrLog
     $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
