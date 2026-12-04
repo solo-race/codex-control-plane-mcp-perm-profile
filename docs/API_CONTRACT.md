@@ -268,6 +268,18 @@ tokens, raw payloads, or private paths outside the configured sandbox projects.
 - `steer_turn`: send extra text to an active turn through app-server `turn/steer`.
 - `fork_thread`: fork an existing thread through app-server `thread/fork`.
 
+Optional `model` and `reasoning_effort` are stored in the durable request.
+`model` is a Codex model ID; Control Plane does not keep a model allowlist.
+`reasoning_effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`, or `ultra`, subject to what the Codex runtime and selected model support.
+For `start_chat` and `send_message`, explicit values are sent to
+`thread/start` or `thread/resume` and to `turn/start`. Omitted settings keep the
+existing behavior. Invalid inputs are rejected, and errors from Codex are
+reported through the operation rather than retried with a replacement model.
+These settings do not override Permission Profile inheritance.
+`steer_turn` cannot change these settings mid-turn. For `fork_thread`,
+`reasoning_effort` requires an initial message.
+
 `codex_submit_task` also accepts optional `input_items` for operations that
 start a new turn: `start_chat`, `send_message`, `execute_plan`, and
 `fork_thread` when `message` is present. Supported v1 items are:

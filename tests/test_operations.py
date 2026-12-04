@@ -921,6 +921,99 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual(1, len(fake.turn_start_calls))
         self.assertEqual("thread-known-only", fake.turn_start_calls[0]["thread_id"])
 
+    def test_submit_task_persists_and_applies_model_settings_to_new_and_resumed_sessions(self) -> None:
+        async def scenario(root: Path) -> None:
+            project = root / "Project"
+            project.mkdir()
+            config = _search_service_config(root, root / ".codex" / "state_5.sqlite")
+            config.inherit_permissions = True
+            thread_id = "thread-existing"
+            transcript = config.sessions_dir / "rollout-existing.jsonl"
+            _write_transcript(transcript, thread_id, project, [("user", "Previous session request")])
+            _create_threads_db(config.codex_state_db, [{
+                "id": thread_id, "rollout_path": str(transcript), "cwd": str(project),
+                "title": "Existing session", "preview": "", "archived": 0,
+                "created_at_ms": 1779667200000, "updated_at_ms": 1779667200000,
+            }])
+            service = ToolService(config)
+            fake = FakeAppServer(service.storage, first_message=None)
+            service._app_server = fake  # type: ignore[assignment]
+            project_id = project_id_for_path(str(project))
+
+            async def submit_and_wait(**args: object) -> None:
+                submitted = await service.call("codex_submit_task", {"project_id": project_id, **args})
+                self.assertTrue(submitted.get("ok"), submitted)
+                operation_id = submitted["operationId"]
+                stored = json.loads(service.storage.get_operation(operation_id)["request_json"])
+                for key in ("model", "reasoning_effort"):
+                    self.assertEqual(args[key], stored[key])
+                self.assertNotIn("sandbox", stored)
+                self.assertNotIn("approval_policy", stored)
+                for _ in range(100):
+                    status = service.codex_get_operation_status({"operation_id": operation_id})
+                    if status.get("turnId"):
+                        return
+                    await asyncio.sleep(0.01)
+                self.fail(f"Operation did not start a turn: {status}")
+
+            try:
+                await submit_and_wait(
+                    operation_type="start_chat", message="Run the new session task",
+                    model="custom-start", reasoning_effort="high",
+                )
+                await submit_and_wait(
+                    operation_type="send_message", chat_id=thread_id, message="Resume a different session",
+                    model="custom-resume", reasoning_effort="ultra", collaboration_mode="default",
+                )
+                self.assertEqual(1, len(fake.thread_start_calls))
+                self.assertEqual("custom-start", fake.thread_start_calls[0]["model"])
+                self.assertEqual("high", fake.thread_start_calls[0]["reasoning_effort"])
+                self.assertEqual(1, len(fake.thread_resume_calls))
+                self.assertEqual(thread_id, fake.thread_resume_calls[0]["thread_id"])
+                self.assertEqual("custom-resume", fake.thread_resume_calls[0]["model"])
+                self.assertEqual("ultra", fake.thread_resume_calls[0]["reasoning_effort"])
+                self.assertEqual(
+                    [("custom-start", "high"), ("custom-resume", "ultra")],
+                    [(call["model"], call["effort"]) for call in fake.turn_start_calls],
+                )
+                self.assertEqual({
+                    "model": "custom-resume", "reasoning_effort": "ultra", "developer_instructions": None,
+                }, fake.turn_start_calls[1]["collaboration_mode"]["settings"])
+                for call in [*fake.thread_start_calls, *fake.turn_start_calls]:
+                    self.assertIsNone(call["approval_policy"])
+                    self.assertIsNone(call["sandbox_policy"])
+            finally:
+                await service.close()
+
+        with TemporaryDirectory() as tmp:
+            asyncio.run(scenario(Path(tmp)))
+
+    def test_submit_task_rejects_invalid_model_settings_before_start(self) -> None:
+        async def scenario(root: Path) -> None:
+            project = root / "Project"
+            project.mkdir()
+            service = ToolService(_search_service_config(root, root / ".codex" / "state_5.sqlite"))
+            fake = FakeAppServer(service.storage, first_message=None)
+            service._app_server = fake  # type: ignore[assignment]
+            try:
+                for key, value in (
+                    ("model", "  "), ("model", 42), ("reasoning_effort", "typo"), ("reasoning_effort", ""),
+                ):
+                    with self.subTest(key=key, value=value):
+                        result = await service.call("codex_submit_task", {
+                            "operation_type": "start_chat", "project_id": project_id_for_path(str(project)),
+                            "message": "Invalid model settings", key: value,
+                        })
+                        self.assertEqual("INVALID_ARGUMENT", result["error"]["code"])
+                        self.assertIn(key, result["error"]["message"])
+                self.assertEqual([], fake.thread_start_calls)
+                self.assertEqual([], fake.turn_start_calls)
+            finally:
+                await service.close()
+
+        with TemporaryDirectory() as tmp:
+            asyncio.run(scenario(Path(tmp)))
+
     def test_submit_task_output_schema_passes_to_turn_start_and_persists_structured_report(self) -> None:
         async def scenario() -> tuple[dict, dict, dict, list[dict], dict]:
             with TemporaryDirectory() as tmp:

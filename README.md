@@ -291,6 +291,12 @@ codex_get_operation_status(operationId)
 Use the same `client_request_id` when a caller retries after a transport timeout.
 The retry returns the existing operation instead of creating another turn.
 
+Optionally set `model` and/or `reasoning_effort` on `codex_submit_task` when
+starting or continuing a chat. The operation stores the supplied settings and
+passes them to Codex; omitted fields use the existing defaults. Use a model
+available to your Codex runtime. Invalid settings fail rather than selecting a
+substitute model. These overrides do not change Permission Profile inheritance.
+
 Attach screenshots or other image evidence:
 
 ```text

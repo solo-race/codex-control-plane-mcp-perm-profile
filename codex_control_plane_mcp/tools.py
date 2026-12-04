@@ -102,6 +102,7 @@ from .turn_tracker import progress_event_to_tool, turn_progress_status_fields, v
 
 UI_RELOAD_NOTE = "Desktop UI may not visually update until restart/reload for UI-started chats."
 DEFAULT_TOOL_START_TIMEOUT_SECONDS = 300
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 DEFAULT_FIRST_MESSAGE_TIMEOUT_SECONDS = 0
 OPERATION_LEASE_TTL_SECONDS = 120
 OPERATION_HEARTBEAT_SECONDS = 30
@@ -703,7 +704,18 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "title": {"type": ["string", "null"], "default": None},
                 "cwd": {"type": ["string", "null"], "default": None},
-                "model": {"type": ["string", "null"], "default": None},
+                "model": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "default": None,
+                    "description": "Optional Codex model ID for a new or resumed thread. Omit to keep the existing behavior.",
+                },
+                "reasoning_effort": {
+                    "type": ["string", "null"],
+                    "enum": [*REASONING_EFFORTS, None],
+                    "default": None,
+                    "description": "Optional Codex reasoning effort for operations that start a turn. Support varies by model.",
+                },
                 "fork_config": {"type": ["object", "null"], "default": None, "additionalProperties": True},
                 "ephemeral": {"type": "boolean", "default": False},
                 "output_schema": {
@@ -2317,6 +2329,7 @@ def _operation_request_payload(args: dict[str, Any], *, operation_type: str, mes
         "title",
         "cwd",
         "model",
+        "reasoning_effort",
         "fork_config",
         "ephemeral",
         "output_schema_hash",
@@ -2818,7 +2831,9 @@ def _runtime_policy_public_fields(state: Any) -> dict[str, Any]:
     }
 
 
-def _collaboration_mode(value: Any, *, model: str | None, config: ServerConfig) -> dict[str, Any] | None:
+def _collaboration_mode(
+    value: Any, *, model: str | None, config: ServerConfig, reasoning_effort: str | None = None
+) -> dict[str, Any] | None:
     if value in (None, ""):
         return None
     selected = str(value).strip()
@@ -2828,7 +2843,7 @@ def _collaboration_mode(value: Any, *, model: str | None, config: ServerConfig) 
         "mode": selected,
         "settings": {
             "model": model or config.default_model,
-            "reasoning_effort": None,
+            "reasoning_effort": reasoning_effort,
             "developer_instructions": None,
         },
     }

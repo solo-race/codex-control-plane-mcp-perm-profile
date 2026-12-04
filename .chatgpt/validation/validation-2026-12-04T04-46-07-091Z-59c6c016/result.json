@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "validation_id": "validation-2026-12-04T04-46-07-091Z-59c6c016",
+  "repo_id": "codex-control-plane-mcp-perm-profile",
+  "profile": "test",
+  "status": "passed",
+  "head_sha": "8029e39523d31c621d48c386b0ea4207718d9cec",
+  "worktree_fingerprint": "0edfc1d13899e3f317175e54589513cfd1653ea4776685c0442ea177e8a2ad37",
+  "timestamp": "2026-12-04T04:46:07.232Z",
+  "commands": [
+    {
+      "profile": "test",
+      "script": "pytest",
+      "command": "python3 -m pytest",
+      "status": "passed",
+      "exit_code": 0,
+      "duration_ms": 9402,
+      "stdout_tail": "============================= test session starts ==============================\nplatform linux -- Python 3.14.4, pytest-9.0.2, pluggy-1.6.0\nrootdir: [REDACTED_PATH]\nconfigfile: pyproject.toml\ntestpaths: tests\nplugins: typeguard-4.4.4\ncollected 206 items\n\ntests/test_catalog.py .....                                              [  2%]\ntests/test_chat_reading.py .............                                 [  8%]\ntests/test_chat_summarizer.py ............                               [ 14%]\ntests/test_codex_app_server.py .....                                     [ 16%]\ntests/test_diagnostics.py ............                                   [ 22%]\ntests/test_hooks.py ....                                                 [ 24%]\ntests/test_live_findings_regression.py .......                           [ 28%]\ntests/test_operations.py ............................................... [ 50%]\n....                                                                     [ 52%]\ntests/test_protocol.py .................                                 [ 61%]\ntests/test_review_workflow.py .......                                    [ 64%]\ntests/test_runtime_capabilities.py ........                              [ 68%]\ntests/test_storage.py ..........                                         [ 73%]\ntests/test_thread_lifecycle.py .............                             [ 79%]\ntests/test_transcripts.py ..                                             [ 80%]\ntests/test_worker_architecture.py .......................                [ 91%]\ntests/test_workflows.py .................                                [100%]\n\n============================= 206 passed in 8.98s =============================="
+    }
+  ],
+  "counts": {
+    "total": 1,
+    "passed": 1,
+    "failed": 0,
+    "skipped": 0
+  },
+  "warnings": []
+}

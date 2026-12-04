@@ -237,6 +237,7 @@ class CodexAppServerClient:
         effort: str,
         summary: str,
         timeout_seconds: float | None = 60,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "cwd": cwd,
@@ -248,10 +249,25 @@ class CodexAppServerClient:
             params.update(approvalPolicy=approval_policy, sandboxPolicy=sandbox_policy)
         if model:
             params["model"] = model
+        if reasoning_effort is not None:
+            params["config"] = {"model_reasoning_effort": reasoning_effort}
         return await self.request("thread/start", params, timeout_seconds=timeout_seconds)
 
-    async def thread_resume(self, thread_id: str, cwd: str, timeout_seconds: float | None = 60) -> dict[str, Any]:
-        return await self.request("thread/resume", {"threadId": thread_id, "cwd": cwd}, timeout_seconds=timeout_seconds)
+    async def thread_resume(
+        self,
+        thread_id: str,
+        cwd: str,
+        timeout_seconds: float | None = 60,
+        *,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"threadId": thread_id, "cwd": cwd}
+        if model is not None:
+            params["model"] = model
+        if reasoning_effort is not None:
+            params["config"] = {"model_reasoning_effort": reasoning_effort}
+        return await self.request("thread/resume", params, timeout_seconds=timeout_seconds)
 
     async def thread_fork(
         self,

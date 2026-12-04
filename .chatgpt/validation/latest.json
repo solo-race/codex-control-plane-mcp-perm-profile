@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "validation_id": "validation-2026-12-04T04-46-07-091Z-59c6c016",
+  "repo_id": "codex-control-plane-mcp-perm-profile",
+  "profile": "test",
+  "status": "passed",
+  "head_sha": "8029e39523d31c621d48c386b0ea4207718d9cec",
+  "worktree_fingerprint": "0edfc1d13899e3f317175e54589513cfd1653ea4776685c0442ea177e8a2ad37",
+  "artifact_path": ".chatgpt/validation/validation-2026-12-04T04-46-07-091Z-59c6c016/result.json",
+  "timestamp": "2026-12-04T04:46:07.232Z"
+}

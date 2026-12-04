@@ -1,0 +1,158 @@
+{
+  "patchset_schema_version": 1,
+  "patchset_id": "patchset-2026-12-04T04-45-35-622Z-68bc732d",
+  "repo_id": "codex-control-plane-mcp-perm-profile",
+  "created_at": "2026-12-04T04:45:35.622Z",
+  "intent": "Persist task-level Codex model and reasoning effort and apply them when starting or resuming sessions, without changing inherited permissions",
+  "base_head_sha": "8029e39523d31c621d48c386b0ea4207718d9cec",
+  "files": [
+    {
+      "path": "README.md",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "\nUse the same `client_request_id` when a caller retries after a transport timeout.\nThe retry returns the existing operation instead of creating another turn.\n\nAttach screenshots or other image evidence:\n\n",
+          "replace": "\nUse the same `client_request_id` when a caller retries after a transport timeout.\nThe retry returns the existing operation instead of creating another turn.\n\nOptionally set `model` and/or `reasoning_effort` on `codex_submit_task` when\nstarting or continuing a chat. The operation stores the supplied settings and\npasses them to Codex; omitted fields use the existing defaults. Use a model\navailable to your Codex runtime. Invalid settings fail rather than selecting a\nsubstitute model. These overrides do not change Permission Profile inheritance.\n\nAttach screenshots or other image evidence:\n\n"
+        }
+      ],
+      "expected_old_sha256": "5ad350debdc5320d6d27c52b16c4f9f2295fe08c17fe3c83d633000bd58c39b1",
+      "hunk_count": 1
+    },
+    {
+      "path": "docs/API_CONTRACT.md",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "- `execute_plan`: execute an approved Plan Mode workflow or existing chat plan.\n- `steer_turn`: send extra text to an active turn through app-server `turn/steer`.\n- `fork_thread`: fork an existing thread through app-server `thread/fork`.\n\n`codex_submit_task` also accepts optional `input_items` for operations that\nstart a new turn: `start_chat`, `send_message`, `execute_plan`, and\n",
+          "replace": "- `execute_plan`: execute an approved Plan Mode workflow or existing chat plan.\n- `steer_turn`: send extra text to an active turn through app-server `turn/steer`.\n- `fork_thread`: fork an existing thread through app-server `thread/fork`.\n\nOptional `model` and `reasoning_effort` are stored in the durable request.\n`model` is a Codex model ID; Control Plane does not keep a model allowlist.\n`reasoning_effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,\n`max`, or `ultra`, subject to what the Codex runtime and selected model support.\nFor `start_chat` and `send_message`, explicit values are sent to\n`thread/start` or `thread/resume` and to `turn/start`. Omitted settings keep the\nexisting behavior. Invalid inputs are rejected, and errors from Codex are\nreported through the operation rather than retried with a replacement model.\nThese settings do not override Permission Profile inheritance.\n`steer_turn` cannot change these settings mid-turn. For `fork_thread`,\n`reasoning_effort` requires an initial message.\n\n`codex_submit_task` also accepts optional `input_items` for operations that\nstart a new turn: `start_chat`, `send_message`, `execute_plan`, and\n"
+        }
+      ],
+      "expected_old_sha256": "d02f8567112a6b9f00a150a26290efc2fc473a4231365df2d2b0c9910e3481ce",
+      "hunk_count": 1
+    },
+    {
+      "path": "codex_control_plane_mcp/codex_app_server.py",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "        effort: str,\n        summary: str,\n        timeout_seconds: float | None = 60,\n    ) -> dict[str, Any]:\n        params: dict[str, Any] = {\n            \"cwd\": cwd,\n",
+          "replace": "        effort: str,\n        summary: str,\n        timeout_seconds: float | None = 60,\n        reasoning_effort: str | None = None,\n    ) -> dict[str, Any]:\n        params: dict[str, Any] = {\n            \"cwd\": cwd,\n"
+        },
+        {
+          "find": "            params.update(approvalPolicy=approval_policy, sandboxPolicy=sandbox_policy)\n        if model:\n            params[\"model\"] = model\n        return await self.request(\"thread/start\", params, timeout_seconds=timeout_seconds)\n\n    async def thread_resume(self, thread_id: str, cwd: str, timeout_seconds: float | None = 60) -> dict[str, Any]:\n        return await self.request(\"thread/resume\", {\"threadId\": thread_id, \"cwd\": cwd}, timeout_seconds=timeout_seconds)\n\n    async def thread_fork(\n        self,\n",
+          "replace": "            params.update(approvalPolicy=approval_policy, sandboxPolicy=sandbox_policy)\n        if model:\n            params[\"model\"] = model\n        if reasoning_effort is not None:\n            params[\"config\"] = {\"model_reasoning_effort\": reasoning_effort}\n        return await self.request(\"thread/start\", params, timeout_seconds=timeout_seconds)\n\n    async def thread_resume(\n        self,\n        thread_id: str,\n        cwd: str,\n        timeout_seconds: float | None = 60,\n        *,\n        model: str | None = None,\n        reasoning_effort: str | None = None,\n    ) -> dict[str, Any]:\n        params: dict[str, Any] = {\"threadId\": thread_id, \"cwd\": cwd}\n        if model is not None:\n            params[\"model\"] = model\n        if reasoning_effort is not None:\n            params[\"config\"] = {\"model_reasoning_effort\": reasoning_effort}\n        return await self.request(\"thread/resume\", params, timeout_seconds=timeout_seconds)\n\n    async def thread_fork(\n        self,\n"
+        }
+      ],
+      "expected_old_sha256": "55cc78305708182876fa6ae0a751f4ecbcc9bc2726638793a21cb65f66202f1f",
+      "hunk_count": 2
+    },
+    {
+      "path": "codex_control_plane_mcp/operation_service.py",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "            thread_row = self.catalog.get_thread_row(thread_id)\n            approval_policy = _approval_policy_for_send(args.get(\"approval_policy\"), thread_row, self.config.default_approval_policy)\n            sandbox_policy = _sandbox_policy_for_send(args.get(\"sandbox\"), thread_row, self.config.default_sandbox_policy)\n        collaboration_mode = _collaboration_mode(args.get(\"collaboration_mode\"), model=None, config=self.config)\n        output_schema = args.get(\"_output_schema\") if isinstance(args.get(\"_output_schema\"), dict) else None\n        client = await self._app()\n        try:\n",
+          "replace": "            thread_row = self.catalog.get_thread_row(thread_id)\n            approval_policy = _approval_policy_for_send(args.get(\"approval_policy\"), thread_row, self.config.default_approval_policy)\n            sandbox_policy = _sandbox_policy_for_send(args.get(\"sandbox\"), thread_row, self.config.default_sandbox_policy)\n        model = args.get(\"model\")\n        reasoning_effort = args.get(\"reasoning_effort\")\n        collaboration_mode = _collaboration_mode(\n            args.get(\"collaboration_mode\"), model=model, reasoning_effort=reasoning_effort, config=self.config,\n        )\n        output_schema = args.get(\"_output_schema\") if isinstance(args.get(\"_output_schema\"), dict) else None\n        client = await self._app()\n        try:\n"
+        },
+        {
+          "find": "                    project_id=project_id,\n                    updated_at=_now_iso(),\n                )\n            await client.thread_resume(thread_id, project_path, timeout_seconds=timeout_seconds)\n            if operation_id:\n                self.storage.update_operation(\n                    operation_id,\n",
+          "replace": "                    project_id=project_id,\n                    updated_at=_now_iso(),\n                )\n            await client.thread_resume(\n                thread_id, project_path, timeout_seconds=timeout_seconds, model=model, reasoning_effort=reasoning_effort,\n            )\n            if operation_id:\n                self.storage.update_operation(\n                    operation_id,\n"
+        },
+        {
+          "find": "                cwd=project_path,\n                approval_policy=approval_policy,\n                sandbox_policy=sandbox_policy,\n                model=None,\n                effort=self.config.default_effort,\n                summary=self.config.default_summary,\n                collaboration_mode=collaboration_mode,\n                output_schema=output_schema,\n",
+          "replace": "                cwd=project_path,\n                approval_policy=approval_policy,\n                sandbox_policy=sandbox_policy,\n                model=model,\n                effort=reasoning_effort if reasoning_effort is not None else self.config.default_effort,\n                summary=self.config.default_summary,\n                collaboration_mode=collaboration_mode,\n                output_schema=output_schema,\n"
+        },
+        {
+          "find": "            sandbox_policy = _sandbox_policy(args.get(\"sandbox\")) or self.config.default_sandbox_policy\n            approval_policy = _approval_policy_for_start(args.get(\"approval_policy\"), self.config.default_approval_policy)\n        model = str(args.get(\"model\")) if args.get(\"model\") not in (None, \"\") else None\n        collaboration_mode = _collaboration_mode(args.get(\"collaboration_mode\"), model=model, config=self.config)\n        output_schema = args.get(\"_output_schema\") if isinstance(args.get(\"_output_schema\"), dict) else None\n        try:\n            if prompt_submission_id:\n",
+          "replace": "            sandbox_policy = _sandbox_policy(args.get(\"sandbox\")) or self.config.default_sandbox_policy\n            approval_policy = _approval_policy_for_start(args.get(\"approval_policy\"), self.config.default_approval_policy)\n        model = str(args.get(\"model\")) if args.get(\"model\") not in (None, \"\") else None\n        reasoning_effort = args.get(\"reasoning_effort\")\n        collaboration_mode = _collaboration_mode(\n            args.get(\"collaboration_mode\"), model=model, reasoning_effort=reasoning_effort, config=self.config,\n        )\n        output_schema = args.get(\"_output_schema\") if isinstance(args.get(\"_output_schema\"), dict) else None\n        try:\n            if prompt_submission_id:\n"
+        },
+        {
+          "find": "                approval_policy=approval_policy,\n                sandbox_policy=sandbox_policy,\n                model=model,\n                effort=self.config.default_effort,\n                summary=self.config.default_summary,\n                timeout_seconds=timeout_seconds,\n            )\n",
+          "replace": "                approval_policy=approval_policy,\n                sandbox_policy=sandbox_policy,\n                model=model,\n                effort=reasoning_effort if reasoning_effort is not None else self.config.default_effort,\n                reasoning_effort=reasoning_effort,\n                summary=self.config.default_summary,\n                timeout_seconds=timeout_seconds,\n            )\n"
+        },
+        {
+          "find": "                approval_policy=approval_policy,\n                sandbox_policy=sandbox_policy,\n                model=model,\n                effort=self.config.default_effort,\n                summary=self.config.default_summary,\n                collaboration_mode=collaboration_mode,\n                output_schema=output_schema,\n",
+          "replace": "                approval_policy=approval_policy,\n                sandbox_policy=sandbox_policy,\n                model=model,\n                effort=reasoning_effort if reasoning_effort is not None else self.config.default_effort,\n                summary=self.config.default_summary,\n                collaboration_mode=collaboration_mode,\n                output_schema=output_schema,\n"
+        },
+        {
+          "find": "        operation_type = _required_string(args, \"operation_type\")\n        if operation_type not in {\"start_chat\", \"send_message\", \"execute_plan\", \"steer_turn\", \"fork_thread\"}:\n            raise invalid_argument(\"Unsupported operation_type\", operation_type=operation_type)\n        message: str | None\n        if operation_type == \"fork_thread\":\n            message = _optional_string(args.get(\"message\"))\n        else:\n            message = _required_string(args, \"message\")\n        explicit_client_request_id = _optional_string(args.get(\"client_request_id\"))\n",
+          "replace": "        operation_type = _required_string(args, \"operation_type\")\n        if operation_type not in {\"start_chat\", \"send_message\", \"execute_plan\", \"steer_turn\", \"fork_thread\"}:\n            raise invalid_argument(\"Unsupported operation_type\", operation_type=operation_type)\n        model = args.get(\"model\")\n        if model is not None and (not isinstance(model, str) or not re.fullmatch(r\"[^\\s\\x00-\\x1f\\x7f]+\", model)):\n            raise invalid_argument(\"model must be a non-empty model ID without whitespace or control characters.\")\n        reasoning_effort = args.get(\"reasoning_effort\")\n        if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:\n            raise invalid_argument(\"Unsupported reasoning_effort value.\", supportedValues=list(REASONING_EFFORTS))\n        if operation_type == \"steer_turn\" and (model is not None or reasoning_effort is not None):\n            raise invalid_argument(\"codex_submit_task steer_turn cannot change model or reasoning effort.\")\n        message: str | None\n        if operation_type == \"fork_thread\":\n            message = _optional_string(args.get(\"message\"))\n            if reasoning_effort is not None and message is None:\n                raise invalid_argument(\"codex_submit_task fork_thread reasoning_effort requires an initial message.\")\n        else:\n            message = _required_string(args, \"message\")\n        explicit_client_request_id = _optional_string(args.get(\"client_request_id\"))\n"
+        }
+      ],
+      "expected_old_sha256": "965b0b24d055c688edda00d6781802f24b91c6a41e1edf3fa2832e1b0a275fb7",
+      "hunk_count": 7
+    },
+    {
+      "path": "codex_control_plane_mcp/tools.py",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "\nUI_RELOAD_NOTE = \"Desktop UI may not visually update until restart/reload for UI-started chats.\"\nDEFAULT_TOOL_START_TIMEOUT_SECONDS = 300\nDEFAULT_FIRST_MESSAGE_TIMEOUT_SECONDS = 0\nOPERATION_LEASE_TTL_SECONDS = 120\nOPERATION_HEARTBEAT_SECONDS = 30\n",
+          "replace": "\nUI_RELOAD_NOTE = \"Desktop UI may not visually update until restart/reload for UI-started chats.\"\nDEFAULT_TOOL_START_TIMEOUT_SECONDS = 300\nREASONING_EFFORTS = (\"none\", \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\", \"ultra\")\nDEFAULT_FIRST_MESSAGE_TIMEOUT_SECONDS = 0\nOPERATION_LEASE_TTL_SECONDS = 120\nOPERATION_HEARTBEAT_SECONDS = 30\n"
+        },
+        {
+          "find": "                },\n                \"title\": {\"type\": [\"string\", \"null\"], \"default\": None},\n                \"cwd\": {\"type\": [\"string\", \"null\"], \"default\": None},\n                \"model\": {\"type\": [\"string\", \"null\"], \"default\": None},\n                \"fork_config\": {\"type\": [\"object\", \"null\"], \"default\": None, \"additionalProperties\": True},\n                \"ephemeral\": {\"type\": \"boolean\", \"default\": False},\n                \"output_schema\": {\n",
+          "replace": "                },\n                \"title\": {\"type\": [\"string\", \"null\"], \"default\": None},\n                \"cwd\": {\"type\": [\"string\", \"null\"], \"default\": None},\n                \"model\": {\n                    \"type\": [\"string\", \"null\"],\n                    \"minLength\": 1,\n                    \"default\": None,\n                    \"description\": \"Optional Codex model ID for a new or resumed thread. Omit to keep the existing behavior.\",\n                },\n                \"reasoning_effort\": {\n                    \"type\": [\"string\", \"null\"],\n                    \"enum\": [*REASONING_EFFORTS, None],\n                    \"default\": None,\n                    \"description\": \"Optional Codex reasoning effort for operations that start a turn. Support varies by model.\",\n                },\n                \"fork_config\": {\"type\": [\"object\", \"null\"], \"default\": None, \"additionalProperties\": True},\n                \"ephemeral\": {\"type\": \"boolean\", \"default\": False},\n                \"output_schema\": {\n"
+        },
+        {
+          "find": "        \"title\",\n        \"cwd\",\n        \"model\",\n        \"fork_config\",\n        \"ephemeral\",\n        \"output_schema_hash\",\n",
+          "replace": "        \"title\",\n        \"cwd\",\n        \"model\",\n        \"reasoning_effort\",\n        \"fork_config\",\n        \"ephemeral\",\n        \"output_schema_hash\",\n"
+        },
+        {
+          "find": "    }\n\n\ndef _collaboration_mode(value: Any, *, model: str | None, config: ServerConfig) -> dict[str, Any] | None:\n    if value in (None, \"\"):\n        return None\n    selected = str(value).strip()\n",
+          "replace": "    }\n\n\ndef _collaboration_mode(\n    value: Any, *, model: str | None, config: ServerConfig, reasoning_effort: str | None = None\n) -> dict[str, Any] | None:\n    if value in (None, \"\"):\n        return None\n    selected = str(value).strip()\n"
+        },
+        {
+          "find": "        \"mode\": selected,\n        \"settings\": {\n            \"model\": model or config.default_model,\n            \"reasoning_effort\": None,\n            \"developer_instructions\": None,\n        },\n    }\n",
+          "replace": "        \"mode\": selected,\n        \"settings\": {\n            \"model\": model or config.default_model,\n            \"reasoning_effort\": reasoning_effort,\n            \"developer_instructions\": None,\n        },\n    }\n"
+        }
+      ],
+      "expected_old_sha256": "3790c9a25a0171ed548666883d8bc72f56e154469e17e19f18478d1366829a15",
+      "hunk_count": 5
+    },
+    {
+      "path": "tests/helpers.py",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "            \"activeTurns\": [],\n        }\n\n    async def thread_resume(self, thread_id: str, cwd: str, timeout_seconds: float | None = 60) -> dict:\n        self.thread_resume_calls.append({\"thread_id\": thread_id, \"cwd\": cwd, \"timeout_seconds\": timeout_seconds})\n        return {\"threadId\": thread_id}\n\n    async def thread_start(self, **kwargs: object) -> dict:\n",
+          "replace": "            \"activeTurns\": [],\n        }\n\n    async def thread_resume(self, thread_id: str, cwd: str, timeout_seconds: float | None = 60, **kwargs: object) -> dict:\n        self.thread_resume_calls.append({\"thread_id\": thread_id, \"cwd\": cwd, \"timeout_seconds\": timeout_seconds, **kwargs})\n        return {\"threadId\": thread_id}\n\n    async def thread_start(self, **kwargs: object) -> dict:\n"
+        }
+      ],
+      "expected_old_sha256": "67db496860b1c3308faefb21217ceb6869dcd0ba0c742dd679b3f2affdaf0ac6",
+      "hunk_count": 1
+    },
+    {
+      "path": "tests/test_codex_app_server.py",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "                            {\"sandbox\", \"sandboxPolicy\", \"permissions\", \"approvalPolicy\", \"config\"}.isdisjoint(params),\n                            params,\n                        )\n\n        with TemporaryDirectory() as tmp, patch.dict(os.environ, {\"CODEX_MCP_PERMISSION_MODE\": \"inherit\"}):\n            asyncio.run(scenario(Path(tmp)))\n",
+          "replace": "                            {\"sandbox\", \"sandboxPolicy\", \"permissions\", \"approvalPolicy\", \"config\"}.isdisjoint(params),\n                            params,\n                        )\n\n        with TemporaryDirectory() as tmp, patch.dict(os.environ, {\"CODEX_MCP_PERMISSION_MODE\": \"inherit\"}):\n            asyncio.run(scenario(Path(tmp)))\n\n    def test_task_model_settings_do_not_override_inherited_permissions(self) -> None:\n        async def scenario(root: Path) -> None:\n            client = CodexAppServerClient(ServerConfig.load(root), McpStorage(root / \"mcp.sqlite\"))\n            request = AsyncMock(return_value={})\n            cwd = str(root)\n            with patch.object(client, \"request\", request):\n                await client.thread_start(\n                    cwd=cwd, approval_policy=\"never\", sandbox_policy={\"type\": \"workspaceWrite\"},\n                    model=\"provider/custom-model\", effort=\"high\", reasoning_effort=\"high\", summary=\"auto\",\n                )\n                await client.thread_resume(\"thread-id\", cwd, model=\"provider/custom-model\", reasoning_effort=\"high\")\n                await client.turn_start(\n                    thread_id=\"thread-id\", cwd=cwd, input_items=[],\n                    approval_policy=\"never\", sandbox_policy={\"type\": \"workspaceWrite\"},\n                    model=\"provider/custom-model\", effort=\"high\", summary=\"auto\",\n                )\n\n            start, resume, turn = request.await_args_list\n            self.assertEqual([\"thread/start\", \"thread/resume\", \"turn/start\"], [call.args[0] for call in (start, resume, turn)])\n            for call in (start, resume, turn):\n                params = call.args[1]\n                self.assertEqual(\"provider/custom-model\", params[\"model\"])\n                self.assertTrue({\"sandbox\", \"sandboxPolicy\", \"permissions\", \"approvalPolicy\"}.isdisjoint(params), params)\n            self.assertEqual({\"model_reasoning_effort\": \"high\"}, start.args[1][\"config\"])\n            self.assertEqual({\n                \"threadId\": \"thread-id\", \"cwd\": cwd, \"model\": \"provider/custom-model\",\n                \"config\": {\"model_reasoning_effort\": \"high\"},\n            }, resume.args[1])\n            self.assertEqual(\"high\", turn.args[1][\"effort\"])\n            self.assertNotIn(\"config\", turn.args[1])\n\n        with TemporaryDirectory() as tmp, patch.dict(os.environ, {\"CODEX_MCP_PERMISSION_MODE\": \"inherit\"}):\n            asyncio.run(scenario(Path(tmp)))\n"
+        }
+      ],
+      "expected_old_sha256": "bad8dd72b2f5e7e979854176ded531e829c18413e1103446a1c0356b490f121f",
+      "hunk_count": 1
+    },
+    {
+      "path": "tests/test_operations.py",
+      "operation": "edit",
+      "hunks": [
+        {
+          "find": "        self.assertEqual(\"thread-known-only\", result[\"threadId\"])\n        self.assertEqual(1, len(fake.turn_start_calls))\n        self.assertEqual(\"thread-known-only\", fake.turn_start_calls[0][\"thread_id\"])\n\n    def test_submit_task_output_schema_passes_to_turn_start_and_persists_structured_report(self) -> None:\n        async def scenario() -> tuple[dict, dict, dict, list[dict], dict]:\n",
+          "replace": "        self.assertEqual(\"thread-known-only\", result[\"threadId\"])\n        self.assertEqual(1, len(fake.turn_start_calls))\n        self.assertEqual(\"thread-known-only\", fake.turn_start_calls[0][\"thread_id\"])\n\n    def test_submit_task_persists_and_applies_model_settings_to_new_and_resumed_sessions(self) -> None:\n        async def scenario(root: Path) -> None:\n            project = root / \"Project\"\n            project.mkdir()\n            config = _search_service_config(root, root / \".codex\" / \"state_5.sqlite\")\n            config.inherit_permissions = True\n            thread_id = \"thread-existing\"\n            transcript = config.sessions_dir / \"rollout-existing.jsonl\"\n            _write_transcript(transcript, thread_id, project, [(\"user\", \"Previous session request\")])\n            _create_threads_db(config.codex_state_db, [{\n                \"id\": thread_id, \"rollout_path\": str(transcript), \"cwd\": str(project),\n                \"title\": \"Existing session\", \"preview\": \"\", \"archived\": 0,\n                \"created_at_ms\": 1779667200000, \"updated_at_ms\": 1779667200000,\n            }])\n            service = ToolService(config)\n            fake = FakeAppServer(service.storage, first_message=None)\n            service._app_server = fake  # type: ignore[assignment]\n            project_id = project_id_for_path(str(project))\n\n            async def submit_and_wait(**args: object) -> None:\n                submitted = await service.call(\"codex_submit_task\", {\"project_id\": project_id, **args})\n                self.assertTrue(submitted.get(\"ok\"), submitted)\n                operation_id = submitted[\"operationId\"]\n                stored = json.loads(service.storage.get_operation(operation_id)[\"request_json\"])\n                for key in (\"model\", \"reasoning_effort\"):\n                    self.assertEqual(args[key], stored[key])\n                self.assertNotIn(\"sandbox\", stored)\n                self.assertNotIn(\"approval_policy\", stored)\n                for _ in range(100):\n                    status = service.codex_get_operation_status({\"operation_id\": operation_id})\n                    if status.get(\"turnId\"):\n                        return\n                    await asyncio.sleep(0.01)\n                self.fail(f\"Operation did not start a turn: {status}\")\n\n            try:\n                await submit_and_wait(\n                    operation_type=\"start_chat\", message=\"Run the new session task\",\n                    model=\"custom-start\", reasoning_effort=\"high\",\n                )\n                await submit_and_wait(\n                    operation_type=\"send_message\", chat_id=thread_id, message=\"Resume a different session\",\n                    model=\"custom-resume\", reasoning_effort=\"ultra\", collaboration_mode=\"default\",\n                )\n                self.assertEqual(1, len(fake.thread_start_calls))\n                self.assertEqual(\"custom-start\", fake.thread_start_calls[0][\"model\"])\n                self.assertEqual(\"high\", fake.thread_start_calls[0][\"reasoning_effort\"])\n                self.assertEqual(1, len(fake.thread_resume_calls))\n                self.assertEqual(thread_id, fake.thread_resume_calls[0][\"thread_id\"])\n                self.assertEqual(\"custom-resume\", fake.thread_resume_calls[0][\"model\"])\n                self.assertEqual(\"ultra\", fake.thread_resume_calls[0][\"reasoning_effort\"])\n                self.assertEqual(\n                    [(\"custom-start\", \"high\"), (\"custom-resume\", \"ultra\")],\n                    [(call[\"model\"], call[\"effort\"]) for call in fake.turn_start_calls],\n                )\n                self.assertEqual({\n                    \"model\": \"custom-resume\", \"reasoning_effort\": \"ultra\", \"developer_instructions\": None,\n                }, fake.turn_start_calls[1][\"collaboration_mode\"][\"settings\"])\n                for call in [*fake.thread_start_calls, *fake.turn_start_calls]:\n                    self.assertIsNone(call[\"approval_policy\"])\n                    self.assertIsNone(call[\"sandbox_policy\"])\n            finally:\n                await service.close()\n\n        with TemporaryDirectory() as tmp:\n            asyncio.run(scenario(Path(tmp)))\n\n    def test_submit_task_rejects_invalid_model_settings_before_start(self) -> None:\n        async def scenario(root: Path) -> None:\n            project = root / \"Project\"\n            project.mkdir()\n            service = ToolService(_search_service_config(root, root / \".codex\" / \"state_5.sqlite\"))\n            fake = FakeAppServer(service.storage, first_message=None)\n            service._app_server = fake  # type: ignore[assignment]\n            try:\n                for key, value in (\n                    (\"model\", \"  \"), (\"model\", 42), (\"reasoning_effort\", \"typo\"), (\"reasoning_effort\", \"\"),\n                ):\n                    with self.subTest(key=key, value=value):\n                        result = await service.call(\"codex_submit_task\", {\n                            \"operation_type\": \"start_chat\", \"project_id\": project_id_for_path(str(project)),\n                            \"message\": \"Invalid model settings\", key: value,\n                        })\n                        self.assertEqual(\"INVALID_ARGUMENT\", result[\"error\"][\"code\"])\n                        self.assertIn(key, result[\"error\"][\"message\"])\n                self.assertEqual([], fake.thread_start_calls)\n                self.assertEqual([], fake.turn_start_calls)\n            finally:\n                await service.close()\n\n        with TemporaryDirectory() as tmp:\n            asyncio.run(scenario(Path(tmp)))\n\n    def test_submit_task_output_schema_passes_to_turn_start_and_persists_structured_report(self) -> None:\n        async def scenario() -> tuple[dict, dict, dict, list[dict], dict]:\n"
+        }
+      ],
+      "expected_old_sha256": "851f168c97456728320f8314fdf12b6c4861e0f278f1c0aeec55adda6003aeb8",
+      "hunk_count": 1
+    }
+  ],
+  "counts": {
+    "files": 8,
+    "creates": 0,
+    "modifies": 0,
+    "deletes": 0,
+    "renames": 0,
+    "edits": 8
+  }
+}

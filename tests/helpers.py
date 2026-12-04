@@ -279,8 +279,8 @@ class FakeAppServer:
             "activeTurns": [],
         }
 
-    async def thread_resume(self, thread_id: str, cwd: str, timeout_seconds: float | None = 60) -> dict:
-        self.thread_resume_calls.append({"thread_id": thread_id, "cwd": cwd, "timeout_seconds": timeout_seconds})
+    async def thread_resume(self, thread_id: str, cwd: str, timeout_seconds: float | None = 60, **kwargs: object) -> dict:
+        self.thread_resume_calls.append({"thread_id": thread_id, "cwd": cwd, "timeout_seconds": timeout_seconds, **kwargs})
         return {"threadId": thread_id}
 
     async def thread_start(self, **kwargs: object) -> dict:
