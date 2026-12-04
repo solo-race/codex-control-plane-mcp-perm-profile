@@ -376,7 +376,7 @@ class McpDefinitionTests(unittest.TestCase):
 
     def test_collaboration_mode_builder(self) -> None:
         config = ServerConfig(default_model="gpt-5.5")
-        self.assertIsNone(_collaboration_mode(None, model=None, config=config))
+        self.assertIsNone(_collaboration_mode(None, model=None, reasoning_effort=None, config=config))
         self.assertEqual(
             {
                 "mode": "plan",
@@ -386,7 +386,7 @@ class McpDefinitionTests(unittest.TestCase):
                     "developer_instructions": None,
                 },
             },
-            _collaboration_mode("plan", model="gpt-5.4", config=config),
+            _collaboration_mode("plan", model="gpt-5.4", reasoning_effort=None, config=config),
         )
 
     def test_call_tool_result_uses_structured_content_and_error_flag(self) -> None:
