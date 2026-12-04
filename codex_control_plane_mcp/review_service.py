@@ -145,8 +145,6 @@ class ReviewServiceMixin:
                 approval_policy=approval_policy,
                 sandbox_policy=sandbox_policy,
                 model=model,
-                effort=self.config.default_effort,
-                summary=self.config.default_summary,
                 timeout_seconds=timeout_seconds,
             )
             source_thread_id = _extract_thread_id(thread)

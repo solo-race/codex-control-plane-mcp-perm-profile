@@ -269,13 +269,13 @@ tokens, raw payloads, or private paths outside the configured sandbox projects.
 - `fork_thread`: fork an existing thread through app-server `thread/fork`.
 
 Optional `model` and `reasoning_effort` are stored in the durable request.
-`model` is a Codex model ID; Control Plane does not keep a model allowlist.
-`reasoning_effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-`max`, or `ultra`, subject to what the Codex runtime and selected model support.
+`model` and `reasoning_effort` are strings. Control Plane does not keep
+allowlists for them. Use `codex_get_runtime_capabilities` to see the
+`supportedReasoningEfforts` reported for each model.
 For `start_chat` and `send_message`, explicit values are sent to
 `thread/start` or `thread/resume` and to `turn/start`. Omitted settings keep the
-existing behavior. Invalid inputs are rejected, and errors from Codex are
-reported through the operation rather than retried with a replacement model.
+existing behavior. Errors from Codex are reported through the operation
+rather than retried with a replacement model.
 These settings do not override Permission Profile inheritance.
 `steer_turn` cannot change these settings mid-turn. For `fork_thread`,
 `reasoning_effort` requires an initial message.

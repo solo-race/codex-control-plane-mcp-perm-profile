@@ -234,16 +234,12 @@ class CodexAppServerClient:
         approval_policy: str | None,
         sandbox_policy: dict[str, Any] | None,
         model: str | None,
-        effort: str,
-        summary: str,
-        timeout_seconds: float | None = 60,
         reasoning_effort: str | None = None,
+        timeout_seconds: float | None = 60,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "cwd": cwd,
             "serviceName": "codex-control-plane-mcp",
-            "effort": effort,
-            "summary": summary,
         }
         if not self.config.inherit_permissions:
             params.update(approvalPolicy=approval_policy, sandboxPolicy=sandbox_policy)

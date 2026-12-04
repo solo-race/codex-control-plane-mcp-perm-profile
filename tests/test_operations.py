@@ -963,7 +963,7 @@ class McpDefinitionTests(unittest.TestCase):
                 )
                 await submit_and_wait(
                     operation_type="send_message", chat_id=thread_id, message="Resume a different session",
-                    model="custom-resume", reasoning_effort="ultra", collaboration_mode="default",
+                    model="custom-resume", reasoning_effort="future-effort", collaboration_mode="default",
                 )
                 self.assertEqual(1, len(fake.thread_start_calls))
                 self.assertEqual("custom-start", fake.thread_start_calls[0]["model"])
@@ -971,43 +971,17 @@ class McpDefinitionTests(unittest.TestCase):
                 self.assertEqual(1, len(fake.thread_resume_calls))
                 self.assertEqual(thread_id, fake.thread_resume_calls[0]["thread_id"])
                 self.assertEqual("custom-resume", fake.thread_resume_calls[0]["model"])
-                self.assertEqual("ultra", fake.thread_resume_calls[0]["reasoning_effort"])
+                self.assertEqual("future-effort", fake.thread_resume_calls[0]["reasoning_effort"])
                 self.assertEqual(
-                    [("custom-start", "high"), ("custom-resume", "ultra")],
+                    [("custom-start", "high"), ("custom-resume", "future-effort")],
                     [(call["model"], call["effort"]) for call in fake.turn_start_calls],
                 )
                 self.assertEqual({
-                    "model": "custom-resume", "reasoning_effort": "ultra", "developer_instructions": None,
+                    "model": "custom-resume", "reasoning_effort": "future-effort", "developer_instructions": None,
                 }, fake.turn_start_calls[1]["collaboration_mode"]["settings"])
                 for call in [*fake.thread_start_calls, *fake.turn_start_calls]:
                     self.assertIsNone(call["approval_policy"])
                     self.assertIsNone(call["sandbox_policy"])
-            finally:
-                await service.close()
-
-        with TemporaryDirectory() as tmp:
-            asyncio.run(scenario(Path(tmp)))
-
-    def test_submit_task_rejects_invalid_model_settings_before_start(self) -> None:
-        async def scenario(root: Path) -> None:
-            project = root / "Project"
-            project.mkdir()
-            service = ToolService(_search_service_config(root, root / ".codex" / "state_5.sqlite"))
-            fake = FakeAppServer(service.storage, first_message=None)
-            service._app_server = fake  # type: ignore[assignment]
-            try:
-                for key, value in (
-                    ("model", "  "), ("model", 42), ("reasoning_effort", "typo"), ("reasoning_effort", ""),
-                ):
-                    with self.subTest(key=key, value=value):
-                        result = await service.call("codex_submit_task", {
-                            "operation_type": "start_chat", "project_id": project_id_for_path(str(project)),
-                            "message": "Invalid model settings", key: value,
-                        })
-                        self.assertEqual("INVALID_ARGUMENT", result["error"]["code"])
-                        self.assertIn(key, result["error"]["message"])
-                self.assertEqual([], fake.thread_start_calls)
-                self.assertEqual([], fake.turn_start_calls)
             finally:
                 await service.close()
 

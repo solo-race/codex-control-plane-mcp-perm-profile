@@ -49,7 +49,7 @@ class CodexAppServerClientTests(unittest.TestCase):
                 for cwd in (str(root / "repo-a"), str(root / "repo-b")):
                     overrides = {"approval_policy": "never", "sandbox_policy": {"type": "workspaceWrite"}}
                     settings = {"model": "test-model", "effort": "high", "summary": "auto"}
-                    await client.thread_start(cwd=cwd, **overrides, **settings)
+                    await client.thread_start(cwd=cwd, **overrides, model=settings["model"])
                     await client.thread_resume("thread-id", cwd)
                     await client.turn_start(thread_id="thread-id", input_items=[], cwd=cwd, **overrides, **settings)
                     await client.thread_fork(
@@ -82,7 +82,7 @@ class CodexAppServerClientTests(unittest.TestCase):
             with patch.object(client, "request", request):
                 await client.thread_start(
                     cwd=cwd, approval_policy="never", sandbox_policy={"type": "workspaceWrite"},
-                    model="provider/custom-model", effort="high", reasoning_effort="high", summary="auto",
+                    model="provider/custom-model", reasoning_effort="high",
                 )
                 await client.thread_resume("thread-id", cwd, model="provider/custom-model", reasoning_effort="high")
                 await client.turn_start(
@@ -97,7 +97,10 @@ class CodexAppServerClientTests(unittest.TestCase):
                 params = call.args[1]
                 self.assertEqual("provider/custom-model", params["model"])
                 self.assertTrue({"sandbox", "sandboxPolicy", "permissions", "approvalPolicy"}.isdisjoint(params), params)
-            self.assertEqual({"model_reasoning_effort": "high"}, start.args[1]["config"])
+            self.assertEqual({
+                "cwd": cwd, "serviceName": "codex-control-plane-mcp", "model": "provider/custom-model",
+                "config": {"model_reasoning_effort": "high"},
+            }, start.args[1])
             self.assertEqual({
                 "threadId": "thread-id", "cwd": cwd, "model": "provider/custom-model",
                 "config": {"model_reasoning_effort": "high"},

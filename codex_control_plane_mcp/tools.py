@@ -102,7 +102,6 @@ from .turn_tracker import progress_event_to_tool, turn_progress_status_fields, v
 
 UI_RELOAD_NOTE = "Desktop UI may not visually update until restart/reload for UI-started chats."
 DEFAULT_TOOL_START_TIMEOUT_SECONDS = 300
-REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 DEFAULT_FIRST_MESSAGE_TIMEOUT_SECONDS = 0
 OPERATION_LEASE_TTL_SECONDS = 120
 OPERATION_HEARTBEAT_SECONDS = 30
@@ -712,7 +711,6 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "reasoning_effort": {
                     "type": ["string", "null"],
-                    "enum": [*REASONING_EFFORTS, None],
                     "default": None,
                     "description": "Optional Codex reasoning effort for operations that start a turn. Support varies by model.",
                 },
@@ -2832,7 +2830,7 @@ def _runtime_policy_public_fields(state: Any) -> dict[str, Any]:
 
 
 def _collaboration_mode(
-    value: Any, *, model: str | None, config: ServerConfig, reasoning_effort: str | None = None
+    value: Any, *, model: str | None, reasoning_effort: str | None, config: ServerConfig
 ) -> dict[str, Any] | None:
     if value in (None, ""):
         return None

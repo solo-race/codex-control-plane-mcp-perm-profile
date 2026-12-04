@@ -808,8 +808,9 @@ class OperationServiceMixin:
             thread_row = self.catalog.get_thread_row(thread_id)
             approval_policy = _approval_policy_for_send(args.get("approval_policy"), thread_row, self.config.default_approval_policy)
             sandbox_policy = _sandbox_policy_for_send(args.get("sandbox"), thread_row, self.config.default_sandbox_policy)
-        model = args.get("model")
-        reasoning_effort = args.get("reasoning_effort")
+        model = _optional_string(args.get("model"))
+        reasoning_effort = _optional_string(args.get("reasoning_effort"))
+        effort = reasoning_effort or self.config.default_effort
         collaboration_mode = _collaboration_mode(
             args.get("collaboration_mode"), model=model, reasoning_effort=reasoning_effort, config=self.config,
         )
@@ -847,7 +848,7 @@ class OperationServiceMixin:
                 approval_policy=approval_policy,
                 sandbox_policy=sandbox_policy,
                 model=model,
-                effort=reasoning_effort if reasoning_effort is not None else self.config.default_effort,
+                effort=effort,
                 summary=self.config.default_summary,
                 collaboration_mode=collaboration_mode,
                 output_schema=output_schema,
@@ -1091,8 +1092,9 @@ class OperationServiceMixin:
         if not self.config.inherit_permissions:
             sandbox_policy = _sandbox_policy(args.get("sandbox")) or self.config.default_sandbox_policy
             approval_policy = _approval_policy_for_start(args.get("approval_policy"), self.config.default_approval_policy)
-        model = str(args.get("model")) if args.get("model") not in (None, "") else None
-        reasoning_effort = args.get("reasoning_effort")
+        model = _optional_string(args.get("model"))
+        reasoning_effort = _optional_string(args.get("reasoning_effort"))
+        effort = reasoning_effort or self.config.default_effort
         collaboration_mode = _collaboration_mode(
             args.get("collaboration_mode"), model=model, reasoning_effort=reasoning_effort, config=self.config,
         )
@@ -1105,9 +1107,7 @@ class OperationServiceMixin:
                 approval_policy=approval_policy,
                 sandbox_policy=sandbox_policy,
                 model=model,
-                effort=reasoning_effort if reasoning_effort is not None else self.config.default_effort,
                 reasoning_effort=reasoning_effort,
-                summary=self.config.default_summary,
                 timeout_seconds=timeout_seconds,
             )
             thread_id = _extract_thread_id(thread)
@@ -1144,7 +1144,7 @@ class OperationServiceMixin:
                 approval_policy=approval_policy,
                 sandbox_policy=sandbox_policy,
                 model=model,
-                effort=reasoning_effort if reasoning_effort is not None else self.config.default_effort,
+                effort=effort,
                 summary=self.config.default_summary,
                 collaboration_mode=collaboration_mode,
                 output_schema=output_schema,
@@ -1403,12 +1403,8 @@ class OperationServiceMixin:
         operation_type = _required_string(args, "operation_type")
         if operation_type not in {"start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"}:
             raise invalid_argument("Unsupported operation_type", operation_type=operation_type)
-        model = args.get("model")
-        if model is not None and (not isinstance(model, str) or not re.fullmatch(r"[^\s\x00-\x1f\x7f]+", model)):
-            raise invalid_argument("model must be a non-empty model ID without whitespace or control characters.")
-        reasoning_effort = args.get("reasoning_effort")
-        if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
-            raise invalid_argument("Unsupported reasoning_effort value.", supportedValues=list(REASONING_EFFORTS))
+        model = _optional_string(args.get("model"))
+        reasoning_effort = _optional_string(args.get("reasoning_effort"))
         if operation_type == "steer_turn" and (model is not None or reasoning_effort is not None):
             raise invalid_argument("codex_submit_task steer_turn cannot change model or reasoning effort.")
         message: str | None
@@ -1477,7 +1473,7 @@ class OperationServiceMixin:
         now = _now_iso()
         operation_id = str(uuid.uuid4())
         actual_operation_type = operation_type
-        actual_args = dict(args)
+        actual_args = {**args, "model": model, "reasoning_effort": reasoning_effort}
         if not self.config.inherit_permissions:
             if actual_args.get("approval_policy") in (None, ""):
                 actual_args["approval_policy"] = self.config.default_approval_policy
