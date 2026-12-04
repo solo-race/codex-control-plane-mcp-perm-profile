@@ -74,6 +74,40 @@ class CodexAppServerClientTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"CODEX_MCP_PERMISSION_MODE": "inherit"}):
             asyncio.run(scenario(Path(tmp)))
 
+    def test_task_model_settings_do_not_override_inherited_permissions(self) -> None:
+        async def scenario(root: Path) -> None:
+            client = CodexAppServerClient(ServerConfig.load(root), McpStorage(root / "mcp.sqlite"))
+            request = AsyncMock(return_value={})
+            cwd = str(root)
+            with patch.object(client, "request", request):
+                await client.thread_start(
+                    cwd=cwd, approval_policy="never", sandbox_policy={"type": "workspaceWrite"},
+                    model="provider/custom-model", effort="high", reasoning_effort="high", summary="auto",
+                )
+                await client.thread_resume("thread-id", cwd, model="provider/custom-model", reasoning_effort="high")
+                await client.turn_start(
+                    thread_id="thread-id", cwd=cwd, input_items=[],
+                    approval_policy="never", sandbox_policy={"type": "workspaceWrite"},
+                    model="provider/custom-model", effort="high", summary="auto",
+                )
+
+            start, resume, turn = request.await_args_list
+            self.assertEqual(["thread/start", "thread/resume", "turn/start"], [call.args[0] for call in (start, resume, turn)])
+            for call in (start, resume, turn):
+                params = call.args[1]
+                self.assertEqual("provider/custom-model", params["model"])
+                self.assertTrue({"sandbox", "sandboxPolicy", "permissions", "approvalPolicy"}.isdisjoint(params), params)
+            self.assertEqual({"model_reasoning_effort": "high"}, start.args[1]["config"])
+            self.assertEqual({
+                "threadId": "thread-id", "cwd": cwd, "model": "provider/custom-model",
+                "config": {"model_reasoning_effort": "high"},
+            }, resume.args[1])
+            self.assertEqual("high", turn.args[1]["effort"])
+            self.assertNotIn("config", turn.args[1])
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"CODEX_MCP_PERMISSION_MODE": "inherit"}):
+            asyncio.run(scenario(Path(tmp)))
+
     def test_start_passes_configured_codex_home_to_app_server_env(self) -> None:
         async def scenario() -> tuple[dict, dict]:
             with TemporaryDirectory() as tmp:
