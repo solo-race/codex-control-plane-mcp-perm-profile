@@ -415,6 +415,44 @@ class OperationLeaseStorageTests(unittest.TestCase):
         self.assertEqual("running", running["status"])
         self.assertEqual("turn-r", running["turn_id"])
 
+    def test_startup_recovery_does_not_reset_attempted_pi_operations_outside_expiry_batch(self) -> None:
+        with TemporaryDirectory() as tmp:
+            storage = McpStorage(Path(tmp) / "mcp.sqlite")
+            storage.connect()
+            try:
+                request = {"runner": "pi_rpc"}
+                attempted_ids = [f"op-attempted-{index}" for index in range(51)]
+                for operation_id in attempted_ids:
+                    row = _storage_operation_row(
+                        operation_id, status="starting_turn", turn_id=f"pi:{operation_id}", request=request,
+                    )
+                    storage.create_operation({**row, "attempt_count": 1, "max_attempts": 1})
+                storage.create_operation(_storage_operation_row("op-fresh", request=request))
+                now = "2026-05-25T00:05:00+00:00"
+
+                recovered = storage.recover_startup_operations(now=now)
+                self.assertEqual(["op-fresh"], recovered["resetOperationIds"])
+                self.assertEqual([], recovered["runningOperationIds"])
+                statuses = [storage.get_operation(operation_id)["status"] for operation_id in attempted_ids]
+                self.assertCountEqual(["failed"] * 50 + ["starting_turn"], statuses)
+
+                storage.fail_expired_pi_operations(now=now)
+                self.assertTrue(all(storage.get_operation(operation_id)["status"] == "failed" for operation_id in attempted_ids))
+            finally:
+                storage.close()
+
+    def test_queued_pi_cancel_cannot_change_a_leased_operation(self) -> None:
+        with TemporaryDirectory() as tmp:
+            storage = McpStorage(Path(tmp) / "mcp.sqlite")
+            try:
+                row = _storage_operation_row("op-leased", request={"runner": "pi_rpc"})
+                storage.create_operation({**row, "lease_owner": "worker"})
+                self.assertFalse(storage.cancel_queued_pi_operation("op-leased", now=row["updated_at"]))
+                self.assertEqual("queued", storage.get_operation("op-leased")["status"])
+                self.assertFalse(storage.connection.in_transaction)
+            finally:
+                storage.close()
+
     def test_cleanup_prompt_submissions_deletes_only_old_terminal_rows(self) -> None:
         with TemporaryDirectory() as tmp:
             storage = McpStorage(Path(tmp) / "mcp.sqlite")

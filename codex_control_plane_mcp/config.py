@@ -65,6 +65,7 @@ class ServerConfig:
     max_active_turns_per_thread: int = 1
     max_active_write_turns_per_project: int = 1
     max_app_server_pending_requests: int = 8
+    pi_binary_path: Path | None = None
 
     @classmethod
     def load(cls, base_dir: Path | None = None) -> "ServerConfig":
@@ -78,6 +79,7 @@ class ServerConfig:
         codex_home = Path(os.environ.get("CODEX_HOME") or payload.get("codex_home") or DEFAULT_CODEX_HOME)
         projects_root = Path(os.environ.get("CODEX_PROJECTS_ROOT") or payload.get("projects_root") or base_dir)
         codex_binary = _discover_codex_binary(payload)
+        pi_binary = os.environ.get("CODEX_MCP_PI_BINARY") or payload.get("pi_binary_path")
         state_db = Path(os.environ.get("CODEX_MCP_STATE_DB") or payload.get("state_db_path") or (base_dir / "state" / "codex-mcp-state.sqlite3"))
         allowed_raw = os.environ.get("CODEX_ALLOWED_ROOTS") or payload.get("allowed_roots")
         if isinstance(allowed_raw, str):
@@ -103,6 +105,7 @@ class ServerConfig:
                 or projects_root / "_kb_history" / "projects"
             ),
             codex_binary_path=codex_binary,
+            pi_binary_path=Path(pi_binary) if pi_binary else None,
             state_db_path=state_db,
             allowed_roots=allowed_roots,
             inherit_permissions=os.environ.get("CODEX_MCP_PERMISSION_MODE") == "inherit",

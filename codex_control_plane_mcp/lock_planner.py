@@ -20,6 +20,8 @@ def operation_is_write_turn(
 ) -> bool:
     if not operation_consumes_turn_slot(operation, request):
         return False
+    if request.get("runner") == "pi_rpc":
+        return True
     sandbox = str(request.get("sandbox") or "").strip()
     # Codex resolves inherited profiles at runtime; they may permit writes.
     return inherit_permissions or sandbox in {"workspace-write", "danger-full-access"}

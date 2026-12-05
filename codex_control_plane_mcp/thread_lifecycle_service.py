@@ -92,6 +92,11 @@ class ThreadLifecycleServiceMixin:
         )
 
     async def codex_interrupt_turn(self, args: dict[str, Any]) -> dict[str, Any]:
+        operation_id = _optional_string(args.get("operation_id"))
+        if operation_id:
+            operation = self.storage.get_operation(operation_id)
+            if operation and _operation_request_from_row(operation).get("runner") == "pi_rpc":
+                return await self._interrupt_pi_operation(operation, args)
         target = self._resolve_interrupt_target(args)
         thread_id = target["threadId"]
         turn_id = target["turnId"]
@@ -162,6 +167,33 @@ class ThreadLifecycleServiceMixin:
             response["postRepairGuidance"] = post_guidance
             response["postRepairGuidanceText"] = guidance_text(post_guidance)
         return response
+
+    async def _interrupt_pi_operation(self, operation: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        for key in ("thread_id", "turn_id", "workflow_id"):
+            if args.get(key) not in (None, "", operation.get(key)):
+                raise invalid_argument("Pi interrupt target does not match the operation.", field=key)
+        operation_id = str(operation["operation_id"])
+        if operation["status"] not in OPERATION_TERMINAL_STATUSES:
+            if not self.storage.cancel_queued_pi_operation(operation_id, now=_now_iso()):
+                task = self._operation_tasks.get(operation_id)
+                if task is None or self._pi_runner is None or not self._pi_runner.interrupt(operation_id):
+                    raise send_failed("The Pi turn is not live on this worker.", operation_id=operation_id)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(task), timeout=_bounded_int(args.get("timeout_seconds", 30), 1, 120),
+                    )
+                except TimeoutError as exc:
+                    raise send_failed("Pi interruption has not been confirmed.", operation_id=operation_id) from exc
+            operation = self.storage.get_operation(operation_id) or operation
+        return {
+            "ok": True,
+            "interrupted": operation["status"] == "interrupted",
+            "operationId": operation_id,
+            "threadId": operation["thread_id"],
+            "turnId": operation["turn_id"],
+            "status": operation["status"],
+            "pollRecommended": False,
+        }
 
     def _resolve_interrupt_target(self, args: dict[str, Any]) -> dict[str, Any]:
         thread_id = _optional_string(args.get("thread_id"))

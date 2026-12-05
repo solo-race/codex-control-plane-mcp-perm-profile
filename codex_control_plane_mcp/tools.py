@@ -64,6 +64,7 @@ from .hook_installer import hook_status as installed_hook_status
 from .logging_utils import get_logger
 from .models import Chat, Project, TranscriptMessage, TranscriptSummary, TranscriptTurn
 from .pending_interactions import PendingInteractionManager, interaction_row_to_tool
+from .pi_rpc import PiRpcRunner
 from .plan_quality import classify_plan_artifact, classify_plan_text, plan_candidate_payload, plan_hash_for_text, plan_quality_payload
 from .prompt_dedup import DEFAULT_PROMPT_SIMILARITY_THRESHOLD, normalize_prompt, prompt_hash, prompt_similarity
 from .protocol import with_output_schema
@@ -600,12 +601,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_submit_task",
-        "description": "Durably queue a Codex write operation and return immediately with operationId. For new work, pass project_id from codex_list_projects.projectId; project name or project path are accepted as aliases and MCP stores the canonical projectId. Use codex_get_operation_status to poll threadId, turnId, messages, pending interactions, and completion.",
+        "description": "Durably queue a task and return immediately with operationId. Defaults to Codex. For new work, pass project_id from codex_list_projects.projectId; project name or project path are accepted as aliases and MCP stores the canonical projectId. Use codex_get_operation_status to poll threadId, turnId, messages, pending interactions, and completion.",
         "inputSchema": {
             "type": "object",
             "required": ["operation_type"],
             "properties": {
                 "operation_type": {"type": "string", "enum": ["start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"]},
+                "runner": {"type": "string", "enum": ["codex_app_server", "pi_rpc"], "default": "codex_app_server", "description": "pi_rpc is opt-in, uses native Pi tools in a registered project, and supports start_chat and send_message."},
                 "client_request_id": {
                     "type": ["string", "null"],
                     "default": None,
@@ -1155,6 +1157,14 @@ class ToolService:
             ],
         )
         self._app_server: CodexAppServerClient | None = None
+        self._pi_runner = (
+            PiRpcRunner(
+                self.config.pi_binary_path,
+                self.config.state_db_path.parent,
+                capacity=self.config.max_active_turns_global,
+            )
+            if self.config.pi_binary_path is not None else None
+        )
         self._operation_tasks: dict[str, asyncio.Task[None]] = {}
         self._runtime_capabilities_cache: dict[str, Any] | None = None
         self._runtime_capabilities_cache_key: str | None = None
@@ -1279,6 +1289,8 @@ class ToolService:
         self._operation_tasks.clear()
         if self._app_server is not None:
             await self._app_server.stop()
+        if self._pi_runner is not None:
+            await self._pi_runner.close()
         self.storage.close()
 
     def _attach_agent_guidance(self, payload: dict[str, Any], *, surface: str) -> dict[str, Any]:
@@ -1393,7 +1405,7 @@ class ToolService:
         args = arguments or {}
         started = time.monotonic()
         LOG.info("call start name=%s argument_keys=%s", name, sorted(args.keys()))
-        if name != "codex_get_agent_contract" and self._can_schedule_inline():
+        if name not in {"codex_get_agent_contract", "codex_get_operation_status"} and self._can_schedule_inline():
             self._schedule_recoverable_operations()
         try:
             if name == "codex_get_agent_contract":
@@ -1911,6 +1923,7 @@ def _stored_final_report_json(
     turn_id: Any,
     source: Any,
     schema_hash: str | None,
+    read_full_via: str = "codex_get_chat",
 ) -> tuple[str, str]:
     structured, parse_status = _extract_structured_report(final_text)
     report_hash_basis = {"text": final_text, "structured": structured, "schemaHash": schema_hash}
@@ -1920,7 +1933,7 @@ def _stored_final_report_json(
         "threadId": thread_id,
         "turnId": turn_id,
         "source": source or "storage",
-        "readFullVia": "codex_get_chat",
+        "readFullVia": read_full_via,
         "structured": structured,
         "structuredStatus": "parsed" if structured is not None else "not_available",
         "structuredParseStatus": parse_status,
@@ -2319,6 +2332,7 @@ def _tool_surface_hash() -> str:
 def _operation_request_payload(args: dict[str, Any], *, operation_type: str, message: str | None) -> dict[str, Any]:
     keys = {
         "project_id",
+        "runner",
         "chat_id",
         "thread_id",
         "source_thread_id",
@@ -2525,7 +2539,7 @@ def _operation_next_action(payload: dict[str, Any]) -> str:
     if status in {"waiting_for_approval", "waiting_for_user_input"}:
         return "answer_pending_interaction"
     if status == "running":
-        return "poll_turn_status"
+        return "poll_operation_status" if payload.get("runner") == "pi_rpc" else "poll_turn_status"
     if status == "completed":
         if payload.get("operationType") == "fork_thread" and not payload.get("turnId"):
             return "read_forked_thread"

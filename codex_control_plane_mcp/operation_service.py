@@ -1403,6 +1403,12 @@ class OperationServiceMixin:
         operation_type = _required_string(args, "operation_type")
         if operation_type not in {"start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"}:
             raise invalid_argument("Unsupported operation_type", operation_type=operation_type)
+        runner = args.get("runner", "codex_app_server")
+        if runner not in ("codex_app_server", "pi_rpc"):
+            raise invalid_argument("Unsupported task runner.", runner=runner)
+        is_pi = runner == "pi_rpc"
+        if is_pi:
+            self._validate_pi_submission(args, operation_type)
         model = _optional_string(args.get("model"))
         reasoning_effort = _optional_string(args.get("reasoning_effort"))
         if operation_type == "steer_turn" and (model is not None or reasoning_effort is not None):
@@ -1427,6 +1433,7 @@ class OperationServiceMixin:
         if explicit_client_request_id:
             existing = self.storage.get_operation_by_client_request_id(explicit_client_request_id)
             if existing is not None:
+                _require_same_operation_submission(existing, runner, operation_type, args)
                 self._ensure_operation_scheduling(
                     existing,
                     agent_id=agent_id,
@@ -1470,16 +1477,17 @@ class OperationServiceMixin:
             raise invalid_argument("codex_submit_task fork_thread input_items requires an initial message.")
         output_schema, output_schema_state = _validate_output_schema(args.get("output_schema"))
 
-        now = _now_iso()
         operation_id = str(uuid.uuid4())
+        now = _now_iso()
         actual_operation_type = operation_type
         actual_args = {**args, "model": model, "reasoning_effort": reasoning_effort}
-        if not self.config.inherit_permissions:
-            if actual_args.get("approval_policy") in (None, ""):
-                actual_args["approval_policy"] = self.config.default_approval_policy
-            if actual_args.get("sandbox") in (None, ""):
-                actual_args["sandbox"] = _sandbox_value_from_policy(self.config.default_sandbox_policy)
-        _apply_plan_mode_runtime_policy(actual_args, config=self.config)
+        if not is_pi:
+            if not self.config.inherit_permissions:
+                if actual_args.get("approval_policy") in (None, ""):
+                    actual_args["approval_policy"] = self.config.default_approval_policy
+                if actual_args.get("sandbox") in (None, ""):
+                    actual_args["sandbox"] = _sandbox_value_from_policy(self.config.default_sandbox_policy)
+            _apply_plan_mode_runtime_policy(actual_args, config=self.config)
         workflow: dict[str, Any] | None = None
         initial_chat_id: str | None = _optional_string(args.get("chat_id"))
         initial_thread_id: str | None = None
@@ -1487,7 +1495,13 @@ class OperationServiceMixin:
         project_path: str | None = None
         input_item_state: dict[str, Any] | None = None
 
-        if operation_type == "steer_turn":
+        if is_pi:
+            initial_chat_id, project_id, project_path = self._resolve_pi_submission(
+                operation_type, operation_id, initial_chat_id, project_id, args.get("cwd"),
+            )
+            initial_thread_id = initial_chat_id
+            actual_args.update(chat_id=initial_chat_id, project_id=project_id, cwd=project_path)
+        elif operation_type == "steer_turn":
             initial_thread_id = _required_string(args, "thread_id")
             expected_turn_id = _required_string(args, "expected_turn_id")
             target_turn = self._validate_steer_target(thread_id=initial_thread_id, expected_turn_id=expected_turn_id)
@@ -1595,7 +1609,7 @@ class OperationServiceMixin:
                 dedup = self.storage._sqlite_retry(
                     lambda: self._prepare_prompt_submission(
                         project_id=project_id,
-                        project_path_key=path_key(project_path),
+                        project_path_key=("pi_rpc:" if is_pi else "") + path_key(project_path),
                         operation_type=operation_type,
                         message=str(message or ""),
                         dedup_basis=dedup_basis,
@@ -1706,6 +1720,7 @@ class OperationServiceMixin:
             "result_json": None,
             "last_error": None,
             "attempt_count": 0,
+            "max_attempts": 1 if is_pi else 3,
             "created_at": now,
             "updated_at": now,
             "started_at": None,
@@ -1726,6 +1741,12 @@ class OperationServiceMixin:
                 if prompt_submission_id:
                     self.storage.update_prompt_submission(prompt_submission_id, status="failed", updated_at=_now_iso())
                 raise send_failed("Failed to create Codex operation.")
+            if not created:
+                if prompt_submission_id:
+                    self.storage.update_prompt_submission(prompt_submission_id, status="failed", updated_at=_now_iso())
+                _require_same_operation_submission(
+                    operation, runner, operation_type, args, resolved_pi_cwd=project_path if is_pi else None,
+                )
             self.storage._sqlite_retry(
                 lambda: self._ensure_operation_scheduling(
                     operation,
@@ -1751,9 +1772,70 @@ class OperationServiceMixin:
         if self._can_schedule_inline():
             self._schedule_operation_if_needed(operation)
         status = self._operation_status_payload(operation, last_messages=10, message_max_chars=8000)
-        status["idempotent"] = False
+        status["idempotent"] = not created
         status.update(self._dedup_metadata_for_result(dedup_metadata))
         return status
+
+    def _validate_pi_submission(self, args: dict[str, Any], operation_type: str) -> None:
+        if self._pi_runner is None:
+            raise invalid_argument("The pi_rpc runner is not enabled on this control plane.")
+        if operation_type not in {"start_chat", "send_message"}:
+            raise invalid_argument("pi_rpc only supports start_chat and send_message.")
+        unsupported = [
+            key for key in (
+                "sandbox", "approval_policy", "model", "reasoning_effort", "collaboration_mode",
+                "fork_config", "output_schema", "input_items", "workflow_id", "source_thread_id",
+                "thread_id", "expected_turn_id",
+            )
+            if args.get(key) not in (None, "")
+        ]
+        unsupported.extend(key for key in ("ephemeral", "force", "allow_historical_continuation") if args.get(key))
+        if unsupported:
+            raise invalid_argument("These options are not supported by the native Pi runner.", unsupported=unsupported)
+
+    def _registered_pi_project_path(self, project_id: str, *, bound_cwd: str | None = None) -> str:
+        project = self.catalog.get_registered_project(project_id)
+        if project is None:
+            raise project_not_found(project_id)
+        path = project.path
+        if not Path(path).is_dir():
+            raise invalid_argument("The registered Pi project is not a directory.", project_path=path)
+        if bound_cwd is not None and bound_cwd != path:
+            raise invalid_argument("The registered Pi project cwd no longer matches the session binding.")
+        return path
+
+    def _resolve_pi_submission(
+        self, operation_type: str, operation_id: str, chat_id: str | None, project_id: str | None, cwd: Any,
+    ) -> tuple[str, str, str]:
+        if operation_type == "start_chat":
+            if chat_id is not None:
+                raise invalid_argument("pi_rpc start_chat creates a new session; omit chat_id.")
+            if not project_id:
+                raise invalid_argument("codex_submit_task start_chat requires project_id")
+            chat_id = f"pi:{operation_id}"
+            project_path = self._registered_pi_project_path(project_id)
+        else:
+            if not chat_id:
+                raise invalid_argument("codex_submit_task send_message requires chat_id")
+            origin = self.storage.get_operation(chat_id[3:]) if chat_id.startswith("pi:") else None
+            if (
+                not origin
+                or origin.get("thread_id") != chat_id
+                or origin.get("operation_type") != "start_chat"
+                or _operation_request_from_row(origin).get("runner") != "pi_rpc"
+            ):
+                raise thread_not_found(str(chat_id))
+            if origin["status"] not in OPERATION_TERMINAL_STATUSES:
+                raise busy(chat_id, str(origin["status"]))
+            if not origin.get("turn_id"):
+                raise invalid_argument("The Pi session has no accepted prompt.", chat_id=chat_id)
+            if project_id and project_id != origin["project_id"]:
+                raise invalid_argument("The Pi session belongs to a different project.", chat_id=chat_id)
+            project_id = origin["project_id"]
+            project_path = self._registered_pi_project_path(project_id, bound_cwd=str(origin["cwd"] or ""))
+        if cwd and path_key(cwd) != path_key(project_path):
+            raise invalid_argument("Pi cwd must match the session project path.", project_path=project_path)
+        return chat_id, project_id, project_path
 
     def codex_get_operation_status(self, args: dict[str, Any]) -> dict[str, Any]:
         operation_id = _required_string(args, "operation_id")
@@ -1777,6 +1859,8 @@ class OperationServiceMixin:
         if not operation_id:
             return
         if not self._can_execute_operations():
+            return
+        if self._pi_runner is None and _operation_request_from_row(operation).get("runner") == "pi_rpc":
             return
         if str(operation.get("status") or "") not in OPERATION_STARTABLE_STATUSES:
             return
@@ -1807,11 +1891,15 @@ class OperationServiceMixin:
             asyncio.get_running_loop()
         except RuntimeError:
             return
+        now = _now_iso()
+        if self._pi_runner is not None:
+            self.storage.fail_expired_pi_operations(now=now)
         for operation in self.storage.list_startable_operations(
-            now=_now_iso(),
+            now=now,
             limit=limit,
             worker_config_fingerprint=self._config_fingerprint,
             allow_cross_config_recovery=self._allow_cross_config_recovery,
+            pi_enabled=self._pi_runner is not None,
         ):
             self._schedule_operation_if_needed(operation)
 
@@ -1849,7 +1937,9 @@ class OperationServiceMixin:
             self.storage.release_operation_lease(operation_id, lease_owner=self._worker_owner, updated_at=_now_iso())
             return
         operation_type_for_guard = str(operation.get("operation_type") or "")
-        if _optional_string(operation.get("turn_id")) and operation_type_for_guard != "steer_turn":
+        payload = _operation_request_from_row(operation)
+        is_pi = payload.get("runner") == "pi_rpc"
+        if not is_pi and _optional_string(operation.get("turn_id")) and operation_type_for_guard != "steer_turn":
             self.storage.update_operation(
                 operation_id,
                 status="running",
@@ -1863,12 +1953,49 @@ class OperationServiceMixin:
         now = _now_iso()
         self.storage.increment_operation_attempt(operation_id, started_at=now, updated_at=now)
         operation = self.storage.get_operation(operation_id) or operation
-        payload: dict[str, Any] = {}
-        prompt_submission_id: str | None = None
         heartbeat_task = asyncio.create_task(self._operation_heartbeat_loop(operation_id), name=f"codex-operation-heartbeat-{operation_id}")
         try:
-            payload = _operation_request_from_row(operation)
-            payload["_operation_id"] = operation_id
+            if is_pi:
+                await self._run_pi_operation(operation, payload)
+            else:
+                payload["_operation_id"] = operation_id
+                await self._run_codex_operation(operation_id, operation, payload)
+        finally:
+            heartbeat_task.cancel()
+            with suppress(BaseException):
+                await heartbeat_task
+            with suppress(Exception):
+                latest_for_locks = self.storage.get_operation(operation_id) or {}
+                if str(latest_for_locks.get("status") or "") not in {"running", "first_message_received", "waiting_for_approval", "waiting_for_user_input"}:
+                    self.storage.release_resource_locks_for_operation(operation_id)
+            with suppress(Exception):
+                latest_after_run = self.storage.get_operation(operation_id) or {}
+                latest_status = str(latest_after_run.get("status") or "")
+                if latest_status in OPERATION_TERMINAL_STATUSES:
+                    queue_status = latest_status if is_pi or latest_status == "completed" else "failed"
+                    queued_reason = None
+                elif latest_status in OPERATION_STARTABLE_STATUSES:
+                    queue_status = "queued"
+                    queued_reason = "retry_after_worker_error" if latest_after_run.get("last_error") else "waiting_for_worker"
+                else:
+                    queue_status = "running"
+                    queued_reason = None
+                self.storage.update_operation_scheduling(
+                    operation_id,
+                    queue_status=queue_status,
+                    queued_reason=queued_reason,
+                    updated_at=_now_iso(),
+                    worker_id=self._worker_owner,
+                )
+            self.storage.release_operation_lease(operation_id, lease_owner=self._worker_owner, updated_at=_now_iso())
+            task = self._operation_tasks.get(operation_id)
+            if task is not None and task.done():
+                self._operation_tasks.pop(operation_id, None)
+
+    async def _run_codex_operation(
+        self, operation_id: str, operation: dict[str, Any], payload: dict[str, Any],
+    ) -> None:
+        try:
             prompt_submission_id = _optional_string(payload.get("_prompt_submission_id"))
             operation_type = str(operation.get("operation_type") or "")
             if operation_type == "start_chat" and _optional_string(operation.get("thread_id")):
@@ -2155,37 +2282,75 @@ class OperationServiceMixin:
                     )
                     self.storage.update_prompt_submission_by_operation(operation_id, status="failed", updated_at=_now_iso())
             self.storage.release_operation_lease(operation_id, lease_owner=self._worker_owner, updated_at=_now_iso())
-        finally:
-            heartbeat_task.cancel()
-            with suppress(BaseException):
-                await heartbeat_task
-            with suppress(Exception):
-                latest_for_locks = self.storage.get_operation(operation_id) or {}
-                if str(latest_for_locks.get("status") or "") not in {"running", "first_message_received", "waiting_for_approval", "waiting_for_user_input"}:
-                    self.storage.release_resource_locks_for_operation(operation_id)
-            with suppress(Exception):
-                latest_after_run = self.storage.get_operation(operation_id) or {}
-                latest_status = str(latest_after_run.get("status") or "")
-                if latest_status in OPERATION_TERMINAL_STATUSES:
-                    queue_status = "completed" if latest_status == "completed" else "failed"
-                    queued_reason = None
-                elif latest_status in OPERATION_STARTABLE_STATUSES:
-                    queue_status = "queued"
-                    queued_reason = "retry_after_worker_error" if latest_after_run.get("last_error") else "waiting_for_worker"
-                else:
-                    queue_status = "running"
-                    queued_reason = None
-                self.storage.update_operation_scheduling(
-                    operation_id,
-                    queue_status=queue_status,
-                    queued_reason=queued_reason,
-                    updated_at=_now_iso(),
-                    worker_id=self._worker_owner,
-                )
-            self.storage.release_operation_lease(operation_id, lease_owner=self._worker_owner, updated_at=_now_iso())
-            task = self._operation_tasks.get(operation_id)
-            if task is not None and task.done():
-                self._operation_tasks.pop(operation_id, None)
+
+    async def _run_pi_operation(self, operation: dict[str, Any], payload: dict[str, Any]) -> None:
+        operation_id = str(operation["operation_id"])
+        thread_id = str(operation["thread_id"])
+        turn_id = f"pi:{operation_id}"
+        state: dict[str, Any] = {}
+
+        def accepted(disposition: str) -> None:
+            state["promptAcceptedAt"] = _now_iso()
+            state["promptDisposition"] = disposition
+            self.storage.update_operation(
+                operation_id, status="running", phase="running", turn_id=turn_id,
+                result_json=json.dumps(state), updated_at=state["promptAcceptedAt"],
+            )
+            self.storage.update_prompt_submission_by_operation(
+                operation_id, status="running", turn_id=turn_id, updated_at=state["promptAcceptedAt"],
+            )
+            self.storage.update_operation_scheduling(
+                operation_id, queue_status="running", queued_reason=None, updated_at=state["promptAcceptedAt"],
+            )
+
+        def progress(text: str) -> None:
+            state["progress"] = {"kind": "assistant_text", "text": text, "observedAt": _now_iso()}
+            self.storage.update_operation(
+                operation_id, result_json=json.dumps(state, ensure_ascii=False),
+                updated_at=state["progress"]["observedAt"],
+            )
+
+        try:
+            self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
+            cwd = self._registered_pi_project_path(operation["project_id"], bound_cwd=operation["cwd"])
+            result = await self._pi_runner.run(
+                session_id=thread_id.removeprefix("pi:"),
+                operation_id=operation_id,
+                cwd=Path(cwd),
+                resume=operation["operation_type"] == "send_message",
+                message=payload["message"],
+                timeout=_bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200),
+                on_accepted=accepted,
+                on_progress=progress,
+            )
+            if result.settled:
+                state["settledAt"] = _now_iso()
+            self._finish_pi_operation(operation, state, result.status, text=result.text, error=result.error)
+        except asyncio.CancelledError:
+            self._finish_pi_operation(operation, state, "failed", error="Worker stopped during the Pi turn; it was not retried.")
+            raise
+        except TimeoutError:
+            self._finish_pi_operation(operation, state, "failed", error="Pi RPC timed out; the prompt was not retried.")
+        except Exception as exc:
+            self._finish_pi_operation(operation, state, "failed", error=str(exc))
+
+    def _finish_pi_operation(
+        self, operation: dict[str, Any], state: dict[str, Any], status: str, *, text: str = "", error: str | None = None,
+    ) -> None:
+        operation_id = str(operation["operation_id"])
+        now = _now_iso()
+        report = {}
+        if status == "completed" and text:
+            report_hash, report_json = _stored_final_report_json(
+                final_text=text, thread_id=operation["thread_id"], turn_id=f"pi:{operation_id}",
+                source="pi_rpc", schema_hash=None, read_full_via="codex_get_operation_status",
+            )
+            report = {"latest_report_hash": report_hash, "final_report_json": report_json}
+        self.storage.update_operation(
+            operation_id, status=status, phase=status, last_error=redact_text(error, max_chars=500) if error else None,
+            result_json=json.dumps(state, ensure_ascii=False), completed_at=now, updated_at=now, **report,
+        )
+        self.storage.update_prompt_submission_by_operation(operation_id, status=status, updated_at=now)
 
     def _ensure_operation_scheduling(
         self,
@@ -2230,8 +2395,27 @@ class OperationServiceMixin:
         latest = self.storage.get_operation(operation_id) or operation
         turn_id = _optional_string(latest.get("turn_id"))
         thread_id = _optional_string(latest.get("thread_id"))
+        is_pi = _operation_request_from_row(latest).get("runner") == "pi_rpc"
         turn_status: dict[str, Any] | None = None
-        if turn_id:
+        if is_pi:
+            pi_state = _safe_json_dict(latest.get("result_json"))
+            turn_status = {
+                "source": "pi_rpc",
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "status": latest["status"],
+                "updatedAt": latest["updated_at"],
+            }
+            if pi_state.get("settledAt"):
+                turn_status["terminalEvidence"] = {
+                    "source": "pi_rpc.agent_settled", "observedAt": pi_state["settledAt"], "trusted": True,
+                }
+            if progress_events and pi_state.get("progress"):
+                progress = pi_state["progress"]
+                turn_status["progressEvents"] = [{**progress, "text": progress["text"][-progress_max_chars:]}]
+                turn_status["progressEventCount"] = 1
+                turn_status["latestProgressAt"] = progress["observedAt"]
+        elif turn_id:
             try:
                 turn_status = self.codex_get_turn_status(
                     {
@@ -2251,6 +2435,11 @@ class OperationServiceMixin:
             except CodexMcpError:
                 turn_status = None
         response = _operation_row_to_tool(latest)
+        if is_pi:
+            response["runner"] = "pi_rpc"
+            response["runnerState"] = {"promptAcceptedAt": pi_state.get("promptAcceptedAt")}
+            if pi_state.get("promptDisposition"):
+                response["runnerState"]["promptDisposition"] = pi_state["promptDisposition"]
         response["operation_source"] = "durable_queue"
         response["operationSource"] = "durable_queue"
         response["lease_state"] = self._operation_lease_state(latest)
@@ -2386,7 +2575,9 @@ class OperationServiceMixin:
             response["tokenUsage"] = turn_status.get("tokenUsage")
             response["modelReroutes"] = turn_status.get("modelReroutes") or []
             response["warnings"] = turn_status.get("warnings") or []
-        pending_interactions = self._pending_interactions_for_context(thread_id=thread_id, turn_id=turn_id, status="pending", limit=20)
+        pending_interactions = [] if is_pi else self._pending_interactions_for_context(
+            thread_id=thread_id, turn_id=turn_id, status="pending", limit=20,
+        )
         if not pending_interactions:
             pending_interactions = (turn_status or {}).get("pendingInteractions") or []
         response["pendingInteractions"] = pending_interactions
@@ -2397,8 +2588,7 @@ class OperationServiceMixin:
         )
         if final_report is not None:
             response["finalReport"] = final_report
-            refreshed = self.storage.get_operation(operation_id) or latest
-            response["latestReportHash"] = refreshed.get("latest_report_hash")
+            response["latestReportHash"] = latest.get("latest_report_hash")
             output_schema_state = response.get("outputSchemaState")
             if isinstance(output_schema_state, dict):
                 updated_schema_state = dict(output_schema_state)
@@ -2441,7 +2631,7 @@ class OperationServiceMixin:
         if response.get("configRecoveryState", {}).get("state") == "mismatch":
             response["recommendedPollAfterSeconds"] = 0
             response["pollRecommended"] = False
-        if include_events and (thread_id or turn_id):
+        if include_events and not is_pi and (thread_id or turn_id):
             response["events"] = [
                 event_to_tool(row, include_payload=False)
                 for row in self.storage.list_app_server_events(thread_id=thread_id, turn_id=turn_id, limit=50)
@@ -2485,6 +2675,7 @@ class OperationServiceMixin:
                     final_report_json=report_json,
                     updated_at=_now_iso(),
                 )
+                operation["latest_report_hash"] = report_hash
             try:
                 stored = json.loads(report_json)
             except json.JSONDecodeError:
@@ -2944,6 +3135,29 @@ def _resource_keys_value(value: Any) -> list[str]:
     if len(keys) > 50:
         raise invalid_argument("Too many resource_keys.", maxItems=50, actualItems=len(keys))
     return keys
+
+
+def _require_same_operation_submission(
+    operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any], *, resolved_pi_cwd: str | None = None,
+) -> None:
+    if _operation_request_from_row(operation).get("runner", "codex_app_server") != runner:
+        raise invalid_argument("This client_request_id already belongs to a different runner.")
+    if runner != "pi_rpc":
+        return
+    chat_id = _optional_string(args.get("chat_id"))
+    project_id = _optional_string(args.get("project_id"))
+    if operation_type == "start_chat":
+        same_target = chat_id is None and project_id == operation["project_id"]
+    else:
+        same_target = chat_id == operation["thread_id"] and project_id in (None, operation["project_id"])
+    requested_cwd = args.get("cwd")
+    if (
+        operation["operation_type"] != operation_type
+        or not same_target
+        or (resolved_pi_cwd is not None and resolved_pi_cwd != operation["cwd"])
+        or (requested_cwd and path_key(requested_cwd) != path_key(operation["cwd"]))
+    ):
+        raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
 
 
 def _thread_mode_value(value: Any, *, operation_type: str) -> str:

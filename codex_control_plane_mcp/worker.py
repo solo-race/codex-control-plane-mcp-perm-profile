@@ -180,15 +180,16 @@ class CentralWorker:
                 )
 
     async def _schedule_startable_operations(self) -> None:
-        if self._app_server_backpressure():
-            self._mark_waiting_operations("app_server_backpressure")
-            return
-
+        now = _now_iso()
+        if self.service._pi_runner is not None:
+            self.service.storage.fail_expired_pi_operations(now=now)
+        codex_backpressure = self._app_server_backpressure()
         operations = self.service.storage.list_startable_operations(
-            now=_now_iso(),
+            now=now,
             limit=50,
             worker_config_fingerprint=self.service._config_fingerprint,
             allow_cross_config_recovery=self.service._allow_cross_config_recovery,
+            pi_enabled=self.service._pi_runner is not None,
         )
         for operation in operations:
             operation_id = str(operation.get("operation_id") or "")
@@ -201,6 +202,11 @@ class CentralWorker:
                 operation,
                 queued_reason="waiting_for_worker",
             )
+            if codex_backpressure and _operation_request_from_row(operation).get("runner") != "pi_rpc":
+                self.service.storage.update_operation_scheduling(
+                    operation_id, queue_status="queued", queued_reason="app_server_backpressure", updated_at=now,
+                )
+                continue
             decision = self._can_start_operation(operation)
             if not decision["allowed"]:
                 self.service.storage.update_operation_scheduling(
@@ -245,23 +251,6 @@ class CentralWorker:
         pending = int(snapshot.get("pendingRequests") or 0)
         return pending >= self.service.config.max_app_server_pending_requests
 
-    def _mark_waiting_operations(self, reason: str) -> None:
-        for operation in self.service.storage.list_startable_operations(
-            now=_now_iso(),
-            limit=50,
-            worker_config_fingerprint=self.service._config_fingerprint,
-            allow_cross_config_recovery=self.service._allow_cross_config_recovery,
-        ):
-            operation_id = str(operation.get("operation_id") or "")
-            if operation_id:
-                self.service._ensure_operation_scheduling(operation, queued_reason=reason)
-                self.service.storage.update_operation_scheduling(
-                    operation_id,
-                    queue_status="queued",
-                    queued_reason=reason,
-                    updated_at=_now_iso(),
-                )
-
     def _can_start_operation(self, operation: dict[str, Any]) -> dict[str, Any]:
         active = self._active_operations()
         request = _operation_request_from_row(operation)
@@ -298,21 +287,33 @@ class CentralWorker:
             return _deny("thread_slot_limit")
 
         locks = self._locks_for_operation(operation, request, scheduling)
-        existing_locks = self.service.storage.list_resource_locks(limit=500)
-        existing_keys = {str(row.get("lock_key") or "") for row in existing_locks if row.get("operation_id") != operation.get("operation_id")}
-        if any(lock["lock_key"] in existing_keys for lock in locks):
+        existing_locks = {
+            row["lock_key"]: row["project_id"]
+            for row in self.service.storage.list_resource_locks(limit=500)
+            if row["operation_id"] != operation["operation_id"]
+        }
+        lock_keys = {lock["lock_key"] for lock in locks}
+        if not lock_keys.isdisjoint(existing_locks):
+            return _deny("resource_lock_conflict")
+        # Pi's broad native write scope overlaps all same-project writers,
+        # including Codex writes that only hold a resource-key lock.
+        pi_write_key = f"pi-project:{project_key}:write"
+        if pi_write_key in lock_keys and (
+            f"project:{project_key}:write" in existing_locks or any(
+                project_id == operation.get("project_id") and key.startswith(f"resource:{project_key}:")
+                for key, project_id in existing_locks.items()
+            )
+        ):
+            return _deny("resource_lock_conflict")
+        if pi_write_key in existing_locks and any(key.endswith(":write") for key in lock_keys):
             return _deny("resource_lock_conflict")
 
         broad_write_lock = next((lock for lock in locks if lock["lock_key"].startswith("project:") and lock["lock_key"].endswith(":write")), None)
         if broad_write_lock is not None:
-            same_project_writes = [
-                row
-                for row in existing_locks
-                if str(row.get("lock_key") or "").startswith(f"project:{project_key}:")
-                and str(row.get("lock_key") or "").endswith(":write")
-                and row.get("operation_id") != operation.get("operation_id")
-            ]
-            if len(same_project_writes) >= self.service.config.max_active_write_turns_per_project:
+            same_project_writes = sum(
+                key.startswith(f"project:{project_key}:") and key.endswith(":write") for key in existing_locks
+            )
+            if same_project_writes >= self.service.config.max_active_write_turns_per_project:
                 return _deny("write_project_slot_limit")
 
         return {
@@ -341,6 +342,7 @@ class CentralWorker:
               LEFT JOIN tracked_turns AS turns ON turns.turn_id = ops.turn_id
              WHERE ops.status IN ({','.join('?' for _ in starting)})
                 OR turns.status IN ({','.join('?' for _ in turn_active)})
+                OR (ops.status = 'running' AND ops.turn_id LIKE 'pi:%')
                 OR sched.queue_status = 'scheduled'
              ORDER BY ops.updated_at DESC
             """,
@@ -379,7 +381,9 @@ class CentralWorker:
                 )
             )
         if operation_is_write_turn(operation, request, inherit_permissions=self.service.config.inherit_permissions):
-            resource_keys = _json_list(scheduling.get("resource_keys_json"))
+            # Pi's native tools are not constrained by scheduling resource hints.
+            is_pi = request.get("runner") == "pi_rpc"
+            resource_keys = [] if is_pi else _json_list(scheduling.get("resource_keys_json"))
             if resource_keys:
                 for key in resource_keys:
                     locks.append(
@@ -396,7 +400,7 @@ class CentralWorker:
             else:
                 locks.append(
                     _lock(
-                        f"project:{project_key}:write",
+                        f"pi-project:{project_key}:write" if is_pi else f"project:{project_key}:write",
                         operation_id=operation_id,
                         thread_id=thread_id,
                         project_id=project_id,
@@ -424,7 +428,7 @@ class CentralWorker:
                 self.service.storage.release_resource_locks_for_operation(operation_id)
                 continue
             turn_id = _optional_string(operation.get("turn_id"))
-            if turn_id:
+            if turn_id and request.get("runner") != "pi_rpc":
                 turn = self.service.storage.get_tracked_turn(turn_id)
                 if turn is None or str(turn.get("status") or "") not in TURN_ACTIVE_STATUSES:
                     self.service.storage.release_resource_locks_for_operation(operation_id)

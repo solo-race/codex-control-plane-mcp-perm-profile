@@ -403,6 +403,10 @@ class ProjectChatCatalog:
         self._last_refresh_at = now_iso()
         return True
 
+    def get_registered_project(self, project_id: str) -> Project | None:
+        # Native execution needs the current registry, not a cached/discovered project.
+        return next((project for project in self._projects_from_registry() if project.project_id == project_id), None)
+
     def _resolve_project_ref(self, project_ref: str | None, *, allow_refresh: bool = True) -> Project | None:
         ref = str(project_ref or "").strip()
         if not ref:

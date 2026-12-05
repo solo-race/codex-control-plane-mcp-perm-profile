@@ -505,6 +505,46 @@ Use your own stored task text plus `requestSummary.*.sha256` for correlation.
 actual queued work blocked by slots. If there are running turns but
 `queueSummary.queued == 0`, the queue action is `none`.
 
+## Native Pi RPC (opt-in)
+
+The Control Plane can run native Pi repository tasks over local subprocess stdin/stdout.
+Use one long-lived worker (or a single inline MCP process). Set
+`CODEX_MCP_PI_BINARY` to the absolute path of a trusted Pi executable supporting
+the Pi 1.8.0 RPC protocol; in central worker mode set it for both the submitting
+MCP process and the worker. Without this setting, Pi is disabled. Calls without
+`runner` still use Codex.
+
+1. Call `codex_submit_task` with `runner="pi_rpc"`, `operation_type="start_chat"`,
+   an allowlisted `project_id` from the project registry, and the prompt text as `message`.
+2. Poll `codex_get_operation_status(operation_id=...)` for progress and the
+   terminal result. A prompt receipt means Pi accepted the turn, not that the
+   answer is ready. A native command can instead finish as `handled` without a
+   model reply. Cancel with `codex_interrupt_turn(operation_id=...)`.
+3. For a follow-up, pass the returned `chatId` as `chat_id` with
+   `runner="pi_rpc"` and `operation_type="send_message"`. Pi reuses the live
+   process when available and otherwise reopens the saved session. If a
+   follow-up cannot reopen its session, it fails rather than starting a new chat.
+
+Pi runs in the canonical directory of the registered project. The worker
+rechecks the registration before dispatch, and only resumes a saved Pi session
+with a matching working directory. Use a private state directory for the
+saved sessions under `pi-rpc/`. Pi inherits the worker's native environment,
+settings, project trust, tools, extensions, context, approvals, model and retry
+configuration; the Control Plane neither modifies these settings nor copies
+credentials. A session from the earlier text-only setup is not moved to the
+repository; start a new Pi chat if its saved working directory is incompatible.
+
+Pi does not use Codex Permission Profiles and rejects per-turn Codex permission,
+model and workflow options. The project binding and scheduling locks are not
+a sandbox. Use a worker environment and native Pi configuration suitable for
+the approved task. Requests that require an interactive response and cannot be
+relayed fail with a blocked interaction message; the Control Plane never
+answers them. Pi may also skip untrusted project configuration during
+noninteractive startup under its native trust rules. The Control Plane does not
+replay failed or ambiguous turns.
+
+Plane dispatch through Bridge still needs separate `pi_rpc` routing.
+
 ## Runtime capabilities
 
 Use `codex_get_runtime_capabilities` before orchestration or after reconnect. It
