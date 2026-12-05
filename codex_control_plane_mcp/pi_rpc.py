@@ -114,13 +114,9 @@ def _extension_error(record: dict[str, Any]) -> str:
 
 
 def _has_bound_session_file(path: Path, cwd: Path) -> bool:
-    # Pi skips malformed JSONL lines, so both parsers must accept the header.
-    def reject_constant(value: str) -> None:
-        raise ValueError(f"Invalid JSON constant: {value}")
-
     try:
         with path.open("rb") as file:
-            header = json.loads(file.readline().decode("utf-8"), parse_constant=reject_constant)
+            header = json.loads(file.readline().decode("utf-8"))
     except FileNotFoundError:
         return False
     except (OSError, ValueError) as exc:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import Mock, patch
+
 from tests.helpers import *
 
 
@@ -566,3 +568,42 @@ class McpDefinitionTests(unittest.TestCase):
         self.assertEqual("operation", result["interruptedTarget"]["source"])
         self.assertEqual("turn-op-interrupt", result["turnId"])
         self.assertEqual("interrupted", operation["status"])
+
+    def test_interrupt_pi_tries_queued_cancel_only_for_queued_operation(self) -> None:
+        async def scenario(status: str) -> None:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                service = ToolService(_search_service_config(root, root / ".codex" / "state_5.sqlite"))
+                operation_id = "op-pi-interrupt"
+                interrupted = asyncio.Event()
+
+                async def finish() -> None:
+                    await interrupted.wait()
+                    service.storage.update_operation(operation_id, status="interrupted")
+
+                def interrupt(_: str) -> bool:
+                    interrupted.set()
+                    return True
+
+                try:
+                    row = _storage_operation_row(operation_id, status=status, request={"runner": "pi_rpc"})
+                    service.storage.create_operation({**row, "lease_owner": "worker"})
+                    service._operation_tasks[operation_id] = asyncio.create_task(finish())
+                    runner = SimpleNamespace(interrupt=Mock(side_effect=interrupt))
+                    with (
+                        patch.object(service, "_pi_runner", runner),
+                        patch.object(
+                            service.storage, "cancel_queued_pi_operation",
+                            wraps=service.storage.cancel_queued_pi_operation,
+                        ) as cancel,
+                    ):
+                        result = await service.codex_interrupt_turn({"operation_id": operation_id, "timeout_seconds": 1})
+                    self.assertEqual("interrupted", result["status"])
+                    runner.interrupt.assert_called_once_with(operation_id)
+                    self.assertEqual(1 if status == "queued" else 0, cancel.call_count)
+                finally:
+                    await service.close()
+
+        for status in ("running", "queued"):
+            with self.subTest(status=status):
+                asyncio.run(scenario(status))

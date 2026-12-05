@@ -174,7 +174,10 @@ class ThreadLifecycleServiceMixin:
                 raise invalid_argument("Pi interrupt target does not match the operation.", field=key)
         operation_id = str(operation["operation_id"])
         if operation["status"] not in OPERATION_TERMINAL_STATUSES:
-            if not self.storage.cancel_queued_pi_operation(operation_id, now=_now_iso()):
+            canceled = operation["status"] == "queued" and self.storage.cancel_queued_pi_operation(
+                operation_id, now=_now_iso(),
+            )
+            if not canceled:
                 task = self._operation_tasks.get(operation_id)
                 if task is None or self._pi_runner is None or not self._pi_runner.interrupt(operation_id):
                     raise send_failed("The Pi turn is not live on this worker.", operation_id=operation_id)

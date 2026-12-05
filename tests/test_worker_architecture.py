@@ -1099,6 +1099,39 @@ class CentralWorkerArchitectureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("running", first_status["status"])
             self.assertEqual("resource_lock_conflict", second_status["queueState"]["queuedReason"])
 
+    async def test_pi_write_is_not_blocked_by_a_project_id_sharing_its_lock_prefix(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = _search_service_config(root, root / ".codex" / "state_5.sqlite")
+            config.execution_mode = "client"
+            config.pi_binary_path = root / "pi"
+            projects = []
+            for project_id, directory in [("repo", "Project"), ("repo:docs", "Docs")]:
+                path = root / "Workspace" / directory
+                path.mkdir(parents=True)
+                projects.append({"project_id": project_id, "root_path": str(path)})
+            config.projects_registry_path.write_text(json.dumps(projects), encoding="utf-8")
+            service = ToolService(config)
+            worker = CentralWorker(service)
+            try:
+                codex = await service.call("codex_submit_task", {
+                    "operation_type": "start_chat", "project_id": "repo:docs", "message": "Update docs",
+                    "sandbox": "workspace-write", "resource_keys": ["guide.md"],
+                })
+                codex_operation = service.storage.get_operation(codex["operationId"])
+                locks = worker._can_start_operation(codex_operation)["locks"]
+                self.assertTrue(any(lock["lock_key"].startswith("resource:repo:docs:") for lock in locks))
+                service.storage.replace_resource_locks_for_operation(operation_id=codex["operationId"], locks=locks)
+
+                pi = await service.call("codex_submit_task", {
+                    "operation_type": "start_chat", "runner": "pi_rpc", "project_id": "repo",
+                    "message": "Work in another project",
+                })
+                pi_operation = service.storage.get_operation(pi["operationId"])
+                self.assertTrue(worker._can_start_operation(pi_operation)["allowed"])
+            finally:
+                await service.close()
+
     async def test_disjoint_resource_keys_allow_parallel_write_turns(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

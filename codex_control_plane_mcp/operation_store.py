@@ -340,9 +340,7 @@ class OperationStoreMixin:
             SET status = 'failed', phase = 'failed',
                 last_error = 'Worker lease expired during Pi execution; the prompt was not retried.',
                 completed_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
-            WHERE operation_id IN (
-                SELECT operation_id FROM codex_operations WHERE {eligible} LIMIT 50
-            )
+            WHERE {eligible}
             RETURNING operation_id
             """,
             (now, now, now),
@@ -363,10 +361,11 @@ class OperationStoreMixin:
             (now, now, operation_id),
         )
         if cursor.rowcount:
-            self.update_prompt_submission_by_operation(operation_id, status="interrupted", updated_at=now)
-        else:
-            # SQLite opens a write transaction even when UPDATE matches no rows.
-            self.connection.commit()
+            self.connection.execute(
+                "UPDATE codex_prompt_submissions SET status = 'interrupted', updated_at = ? WHERE operation_id = ?",
+                (now, operation_id),
+            )
+        self.connection.commit()
         return bool(cursor.rowcount)
 
     def mark_operation_failed_if_attempts_exhausted(self, operation_id: str, *, updated_at: str, message: str) -> bool:
@@ -405,7 +404,6 @@ class OperationStoreMixin:
 
     def recover_startup_operations(self, *, now: str) -> dict[str, Any]:
         self.fail_expired_pi_operations(now=now)
-        # The bounded sweep may leave attempted Pi operations for the next tick.
         startable = tuple(sorted(OPERATION_STARTABLE_STATUSES))
         placeholders = ",".join("?" for _ in startable)
         rows = self.connection.execute(
@@ -414,7 +412,6 @@ class OperationStoreMixin:
             FROM codex_operations
             WHERE status IN ({placeholders})
               AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
-              AND (COALESCE(attempt_count, 0) = 0 OR (request_json ->> 'runner') IS NOT 'pi_rpc')
             """,
             (*startable, now),
         ).fetchall()

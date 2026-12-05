@@ -295,12 +295,12 @@ class CentralWorker:
         lock_keys = {lock["lock_key"] for lock in locks}
         if not lock_keys.isdisjoint(existing_locks):
             return _deny("resource_lock_conflict")
-        # Pi's broad native write scope overlaps all same-project writers,
-        # including Codex writes that only hold a resource-key lock.
+        # Pi overlaps same-project resource writes. Registered project IDs
+        # can contain ":", so a resource lock's key prefix cannot identify its project.
         pi_write_key = f"pi-project:{project_key}:write"
         if pi_write_key in lock_keys and (
             f"project:{project_key}:write" in existing_locks or any(
-                project_id == operation.get("project_id") and key.startswith(f"resource:{project_key}:")
+                project_id == operation["project_id"] and key.startswith("resource:")
                 for key, project_id in existing_locks.items()
             )
         ):

@@ -377,11 +377,9 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         path, = (self.root / "pi-rpc" / "sessions").glob("*.jsonl")
         header, *entries = path.read_bytes().splitlines(keepends=True)
         foreign = json.dumps({**json.loads(header), "cwd": str(self.root)}).encode() + b"\n"
-        # Python accepts NaN by default, but Pi skips such a line and uses the next header.
-        malformed = header.rstrip()[:-1] + b', "other": NaN}\n'
         for label, content, error in (
             ("foreign cwd", foreign + b"".join(entries), "not bound to the registered project cwd"),
-            ("malformed prefix", malformed + foreign, "could not validate"),
+            ("truncated header", header.rstrip()[:-1], "could not validate"),
         ):
             with self.subTest(label=label):
                 path.write_bytes(content)
