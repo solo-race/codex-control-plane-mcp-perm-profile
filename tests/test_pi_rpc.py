@@ -92,6 +92,10 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         running = await self.wait_status(operation, "running", progress=True)
         self.assertEqual("poll_operation_status", running["nextRecommendedAction"])
         self.assertTrue(running["runnerState"]["promptAcceptedAt"])
+        self.assertEqual(
+            {"provider": "fixture", "modelId": "default", "thinkingLevel": "low"},
+            running["runnerState"]["prePromptSelection"],
+        )
         self.assertEqual("fixture progress", running["progressEvents"][0]["text"])
         self.assertFalse(running.get("finalReport"))
         self.assertNotIn("terminalEvidence", running["turnStatus"])
@@ -138,6 +142,104 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["first", "second", "third"], [
             c["message"] for c in self.commands() if c["type"] == "prompt"
         ])
+
+    async def test_native_selection_is_applied_before_prompt_and_inherited_on_resume(self) -> None:
+        chat = {}
+        offset = 0
+        for overrides, expected_model, expected_thinking, expected_commands in (
+            ({"provider": " fixture ", "model_id": " chosen "}, "chosen", "low",
+             ["get_state", "set_model", "get_state", "prompt"]),
+            ({"thinking_level": "high"}, "chosen", "high",
+             ["get_state", "set_thinking_level", "get_state", "prompt"]),
+            ({"provider": "fixture", "model_id": "limited", "thinking_level": "medium"}, "limited", "medium",
+             ["get_state", "set_model", "set_thinking_level", "get_state", "prompt"]),
+            ({}, "limited", "medium", ["get_state", "prompt"]),
+        ):
+            with self.subTest(overrides=overrides):
+                submitted = await self.submit("selection turn", **chat, **overrides)
+                await self.worker._schedule_startable_operations()
+                done = await self.wait_status(submitted["operationId"], "completed")
+                chat = {"operation_type": "send_message", "chat_id": done["chatId"]}
+                self.assertEqual(submitted["chatId"], chat["chat_id"])
+                self.assertEqual(
+                    {"provider": "fixture", "modelId": expected_model, "thinkingLevel": expected_thinking},
+                    done["runnerState"]["prePromptSelection"],
+                )
+                commands = self.commands()[offset:]
+                self.assertEqual(expected_commands, [command["type"] for command in commands])
+                for command in commands:
+                    if command["type"] == "set_model":
+                        self.assertEqual(("fixture", expected_model), (command["provider"], command["modelId"]))
+                    if command["type"] == "set_thinking_level":
+                        self.assertEqual(expected_thinking, command["level"])
+                offset += len(commands)
+        self.assertEqual(1, len((self.root / "launches").read_text().splitlines()))
+
+        await self.worker_service.close()
+        restarted = self.service("worker")
+        resumed = await self.submit("resume saved selection", **chat)
+        await CentralWorker(restarted)._schedule_startable_operations()
+        done = await self.wait_status(resumed["operationId"], "completed")
+        self.assertEqual({"provider": "fixture", "modelId": "limited", "thinkingLevel": "medium"},
+                         done["runnerState"]["prePromptSelection"])
+        self.assertEqual(["get_state", "prompt"], [command["type"] for command in self.commands()[offset:]])
+
+    async def test_rejected_or_clamped_selection_never_prompts_or_retries(self) -> None:
+        offset = 0
+        for overrides, detail, expected_commands in (
+            ({"provider": "fixture", "model_id": "missing", "thinking_level": "high"},
+             "Synthetic model not found", ["get_state", "set_model"]),
+            ({"provider": "fixture", "model_id": "mismatch", "thinking_level": "high"},
+             "state did not confirm the requested provider/model",
+             ["get_state", "set_model", "set_thinking_level", "get_state"]),
+            ({"thinking_level": "max"},
+             "Synthetic thinking level not supported", ["get_state", "set_thinking_level"]),
+            ({"provider": "fixture", "model_id": "limited", "thinking_level": "xhigh"},
+             "did not apply the requested thinking level xhigh",
+             ["get_state", "set_model", "set_thinking_level", "get_state"]),
+        ):
+            with self.subTest(overrides=overrides):
+                submitted = await self.submit("must not be sent", **overrides)
+                await self.worker._schedule_startable_operations()
+                failed = await self.wait_status(submitted["operationId"], "failed")
+                self.assertIn(detail, failed["lastError"])
+                self.assertEqual(1, failed["attemptCount"])
+                self.assertIsNone(failed["runnerState"]["promptAcceptedAt"])
+                self.assertNotIn("prePromptSelection", failed["runnerState"])
+                self.assertNotIn("terminalEvidence", failed["turnStatus"])
+                commands = self.commands()[offset:]
+                self.assertEqual(expected_commands, [command["type"] for command in commands])
+                offset += len(commands)
+        await self.worker._schedule_startable_operations()
+        self.assertEqual(offset, len(self.commands()))
+
+    async def test_selection_validated_and_bound_to_idempotent_request(self) -> None:
+        for overrides in (
+            {"provider": "fixture"}, {"model_id": "chosen"},
+            {"provider": "  ", "model_id": "chosen"}, {"thinking_level": "unsupported"},
+            {"runner": "codex_app_server", "provider": "fixture", "model_id": "chosen"},
+            {"runner": "codex_app_server", "thinking_level": "high"},
+        ):
+            with self.subTest(overrides=overrides):
+                result = await self.submit("must not dispatch", **overrides)
+                self.assertEqual("INVALID_ARGUMENT", result["error"]["code"])
+        initial = await self.submit(
+            "one request", client_request_id="pi-choice", thinking_level="high",
+            provider=" fixture ", model_id=" chosen ",
+        )
+        duplicate = await self.submit(
+            "one request", client_request_id="pi-choice", thinking_level="high",
+            provider="fixture", model_id="chosen",
+        )
+        self.assertEqual(initial["operationId"], duplicate["operationId"])
+        self.assertTrue(duplicate["idempotent"])
+        changed = await self.submit(
+            "one request", client_request_id="pi-choice", thinking_level="medium",
+            provider="fixture", model_id="chosen",
+        )
+        self.assertEqual("INVALID_ARGUMENT", changed["error"]["code"])
+        self.assertIn("different Pi selection", changed["error"]["message"])
+        self.assertFalse((self.root / "launches").exists())
 
     async def test_native_repository_work_and_same_session_followup(self) -> None:
         alias = self.root / "alias"
@@ -398,6 +500,8 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         for opts, code in (
             ({"sandbox": "workspace-write"}, "INVALID_ARGUMENT"),
             ({"approval_policy": "never"}, "INVALID_ARGUMENT"),
+            ({"model": "codex-model"}, "INVALID_ARGUMENT"),
+            ({"reasoning_effort": "high"}, "INVALID_ARGUMENT"),
             ({"operation_type": "send_message", "chat_id": "/untrusted/session.jsonl"}, "CODEX_THREAD_NOT_FOUND"),
         ):
             self.assertEqual(code, (await self.submit("must not dispatch", **opts))["error"]["code"])

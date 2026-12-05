@@ -55,15 +55,17 @@ class _Session:
             kind = method if method in ("select", "confirm", "input", "editor") else "unsupported request"
             raise PiRpcError(f"Pi interaction blocked ({kind}): this host cannot relay the request; no response was sent.")
 
-    async def check_idle(self, path: Path) -> None:
-        self.send("get_state", "get_state")
+    async def request(self, command: str, **params: Any) -> dict[str, Any]:
+        self.send(command, command, **params)
         while True:
             record = await self.read()
             if record["type"] == "extension_error":
                 raise PiRpcError(_extension_error(record))
             if record["type"] == "response":
-                state = _response_data(record, command="get_state", request_id="get_state")
-                break
+                return _response_data(record, command=command, request_id=command)
+
+    async def check_idle(self, path: Path) -> dict[str, Any]:
+        state = await self.request("get_state")
         if (
             state.get("sessionFile") != str(path)
             or state.get("isStreaming") is not False
@@ -71,6 +73,32 @@ class _Session:
             or state.get("pendingMessageCount") != 0
         ):
             raise PiRpcError("Pi RPC is not bound to the requested idle session.")
+        return state
+
+    async def select(
+        self, path: Path, state: dict[str, Any], *,
+        provider: str | None, model_id: str | None, thinking_level: str | None,
+    ) -> dict[str, str]:
+        if provider is not None:
+            await self.request("set_model", provider=provider, modelId=model_id)
+        if thinking_level is not None:
+            await self.request("set_thinking_level", level=thinking_level)
+        if provider is not None or thinking_level is not None:
+            # Pi acknowledges thinking changes even when it clamps the level.
+            state = await self.check_idle(path)
+        model = state.get("model")
+        selection = {}
+        if isinstance(model, dict):
+            if isinstance(model.get("provider"), str) and isinstance(model.get("id"), str):
+                selection.update(provider=model["provider"], modelId=model["id"])
+        level = state.get("thinkingLevel")
+        if isinstance(level, str):
+            selection["thinkingLevel"] = level
+        if provider is not None and (selection.get("provider"), selection.get("modelId")) != (provider, model_id):
+            raise PiRpcError("Pi RPC state did not confirm the requested provider/model.")
+        if thinking_level is not None and level != thinking_level:
+            raise PiRpcError(f"Pi RPC did not apply the requested thinking level {thinking_level}.")
+        return selection
 
     def request_abort(self) -> None:
         self.cancel_requested = True
@@ -164,6 +192,10 @@ class PiRpcRunner:
         timeout: int,
         on_accepted: Callable[[str], None],
         on_progress: Callable[[str], None],
+        on_selection: Callable[[dict[str, str]], None],
+        provider: str | None = None,
+        model_id: str | None = None,
+        thinking_level: str | None = None,
     ) -> PiTurnResult:
         path = self.session_file(session_id)
         session = self._sessions.get(session_id)
@@ -190,7 +222,13 @@ class PiRpcRunner:
                     raise PiRpcError("The persisted Pi session is missing; a new session was not started.")
                 if not live:
                     await self._start(session, path, cwd)
-                await session.check_idle(path)
+                state = await session.check_idle(path)
+                if not session.cancel_requested:
+                    selection = await session.select(
+                        path, state, provider=provider, model_id=model_id, thinking_level=thinking_level,
+                    )
+                    if selection:
+                        on_selection(selection)
                 if session.cancel_requested:
                     result = PiTurnResult("interrupted")
                 else:

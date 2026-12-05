@@ -27,13 +27,24 @@ cwd = Path.cwd()
 assert args == ["--mode", "rpc", "--session", str(path)]
 assert cwd == root / "Project"
 assert os.environ["PI_CODING_AGENT_DIR"] == str(root / "selected-pi-agent")
-history = path.read_text().splitlines()[1:] if path.is_file() else []
+model = {"provider": "fixture", "id": "default"}
+thinking_level = "low"
+history = []
+if path.is_file():
+    header, *history = path.read_text().splitlines()
+    saved = json.loads(header)
+    model = saved["model"]
+    thinking_level = saved["thinkingLevel"]
 with (root / "launches").open("a") as log:
     log.write(f"{os.getpid()}\n")
 
 
 def respond(request, **data):
     emit("response", id=request["id"], command=request["type"], success=True, data=data)
+
+
+def reject(request, error):
+    emit("response", id=request["id"], command=request["type"], success=False, error=error)
 
 
 def interaction(method):
@@ -49,7 +60,25 @@ for line in sys.stdin:
         log.write(json.dumps(request) + "\n")
     match request["type"]:
         case "get_state":
-            respond(request, sessionFile=str(bound_path), isStreaming=False, isCompacting=False, pendingMessageCount=0)
+            respond(
+                request, sessionFile=str(bound_path), isStreaming=False, isCompacting=False, pendingMessageCount=0,
+                model=model, thinkingLevel=thinking_level,
+            )
+        case "set_model":
+            if request["provider"] != "fixture" or request["modelId"] not in {"chosen", "limited", "mismatch"}:
+                reject(request, "Synthetic model not found")
+                continue
+            selected = {"provider": request["provider"], "id": request["modelId"]}
+            if selected["id"] != "mismatch":
+                model = selected
+            respond(request, **selected)
+        case "set_thinking_level":
+            level = request["level"]
+            if level == "max":
+                reject(request, "Synthetic thinking level not supported")
+                continue
+            thinking_level = "medium" if model["id"] == "limited" and level == "xhigh" else level
+            respond(request)
         case "prompt":
             message = request["message"]
             if message in {"handled", "handled error", "handled rebind"}:
@@ -101,7 +130,10 @@ for line in sys.stdin:
                 assert history == ["edit and test"]
                 text = Path("sample.py").read_text().strip()
             history.append(message)
-            header = json.dumps({"type": "session", "id": path.stem, "cwd": str(cwd)})
+            header = json.dumps({
+                "type": "session", "id": path.stem, "cwd": str(cwd), "model": model,
+                "thinkingLevel": thinking_level,
+            })
             path.write_text("\n".join([header, *history]) + "\n")
             if message == "long result":
                 text = "x" * 200_000 + "fixture end"

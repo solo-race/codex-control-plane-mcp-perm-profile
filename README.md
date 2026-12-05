@@ -525,13 +525,32 @@ MCP process and the worker. Without this setting, Pi is disabled. Calls without
    process when available and otherwise reopens the saved session. If a
    follow-up cannot reopen its session, it fails rather than starting a new chat.
 
+On either `start_chat` or `send_message`, pass `provider` and `model_id`
+together to select a model available in Pi. You can also pass `thinking_level`,
+with or without a model selection: `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, or `max`. The model must support the requested level. Codex's `model`
+and `reasoning_effort` fields do not apply to Pi.
+
+The worker applies the model first, then the thinking level, before sending
+the prompt. With no overrides, Pi keeps its defaults or the session's saved
+selection. A model switch can adjust the thinking level if none was requested.
+If Pi rejects a setting or applies a different value (including lowering a
+thinking level), the operation fails without sending the prompt, retrying, or
+choosing a substitute. Settings change Pi session state: a successful model
+change can remain in the session even if the thinking change fails. The worker
+does not roll back changes Pi already made.
+
+When observed, status includes `runnerState.prePromptSelection` with any of
+`provider`, `modelId`, and `thinkingLevel` that Pi reported before dispatch.
+This is session state, not proof that a model ran or produced a response.
+
 Pi runs in the canonical directory of the registered project. The worker
 rechecks the registration before dispatch, and only resumes a saved Pi session
 with a matching working directory. Use a private state directory for the
 saved sessions under `pi-rpc/`. Pi inherits the worker's native environment,
 settings, project trust, tools, extensions, context, approvals, model and retry
-configuration; the Control Plane neither modifies these settings nor copies
-credentials. A session from the earlier text-only setup is not moved to the
+configuration; the Control Plane does not modify the native configuration or
+copy credentials. A session from the earlier text-only setup is not moved to the
 repository; start a new Pi chat if its saved working directory is incompatible.
 
 Pi does not use Codex Permission Profiles and rejects per-turn Codex permission,

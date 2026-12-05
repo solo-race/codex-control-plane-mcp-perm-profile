@@ -104,6 +104,8 @@ from .turn_tracker import progress_event_to_tool, turn_progress_status_fields, v
 UI_RELOAD_NOTE = "Desktop UI may not visually update until restart/reload for UI-started chats."
 DEFAULT_TOOL_START_TIMEOUT_SECONDS = 300
 DEFAULT_FIRST_MESSAGE_TIMEOUT_SECONDS = 0
+PI_SELECTION_FIELDS = ("provider", "model_id", "thinking_level")
+PI_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 OPERATION_LEASE_TTL_SECONDS = 120
 OPERATION_HEARTBEAT_SECONDS = 30
 OUTPUT_SCHEMA_MAX_CHARS = 50_000
@@ -715,6 +717,21 @@ TOOLS: list[dict[str, Any]] = [
                     "type": ["string", "null"],
                     "default": None,
                     "description": "Optional Codex reasoning effort for operations that start a turn. Support varies by model.",
+                },
+                "provider": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "description": "Native Pi provider for pi_rpc. Supply together with model_id.",
+                },
+                "model_id": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "description": "Native Pi model ID for pi_rpc. Supply together with provider.",
+                },
+                "thinking_level": {
+                    "type": ["string", "null"],
+                    "enum": [*PI_THINKING_LEVELS, None],
+                    "description": "Native Pi thinking level for pi_rpc. The selected model must support it.",
                 },
                 "fork_config": {"type": ["object", "null"], "default": None, "additionalProperties": True},
                 "ephemeral": {"type": "boolean", "default": False},
@@ -2342,6 +2359,7 @@ def _operation_request_payload(args: dict[str, Any], *, operation_type: str, mes
         "cwd",
         "model",
         "reasoning_effort",
+        *PI_SELECTION_FIELDS,
         "fork_config",
         "ephemeral",
         "output_schema_hash",

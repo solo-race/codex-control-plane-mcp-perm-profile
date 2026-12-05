@@ -1408,7 +1408,10 @@ class OperationServiceMixin:
             raise invalid_argument("Unsupported task runner.", runner=runner)
         is_pi = runner == "pi_rpc"
         if is_pi:
+            args = dict(args)
             self._validate_pi_submission(args, operation_type)
+        elif any(args.get(key) is not None for key in PI_SELECTION_FIELDS):
+            raise invalid_argument("provider, model_id and thinking_level are only supported by pi_rpc.")
         model = _optional_string(args.get("model"))
         reasoning_effort = _optional_string(args.get("reasoning_effort"))
         if operation_type == "steer_turn" and (model is not None or reasoning_effort is not None):
@@ -1792,6 +1795,14 @@ class OperationServiceMixin:
         unsupported.extend(key for key in ("ephemeral", "force", "allow_historical_continuation") if args.get(key))
         if unsupported:
             raise invalid_argument("These options are not supported by the native Pi runner.", unsupported=unsupported)
+        provider, model_id, thinking_level = (args.get(key) for key in PI_SELECTION_FIELDS)
+        if (provider is None) != (model_id is None):
+            raise invalid_argument("Pi provider and model_id must be supplied together.")
+        if provider is not None:
+            for key in ("provider", "model_id"):
+                args[key] = _required_string(args, key)
+        if thinking_level is not None and thinking_level not in PI_THINKING_LEVELS:
+            raise invalid_argument("Unsupported Pi thinking_level.", allowed_levels=list(PI_THINKING_LEVELS))
 
     def _registered_pi_project_path(self, project_id: str, *, bound_cwd: str | None = None) -> str:
         project = self.catalog.get_registered_project(project_id)
@@ -2310,6 +2321,9 @@ class OperationServiceMixin:
                 updated_at=state["progress"]["observedAt"],
             )
 
+        def selected(selection: dict[str, str]) -> None:
+            state["prePromptSelection"] = selection
+
         try:
             self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
             cwd = self._registered_pi_project_path(operation["project_id"], bound_cwd=operation["cwd"])
@@ -2322,6 +2336,10 @@ class OperationServiceMixin:
                 timeout=_bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200),
                 on_accepted=accepted,
                 on_progress=progress,
+                provider=payload.get("provider"),
+                model_id=payload.get("model_id"),
+                thinking_level=payload.get("thinking_level"),
+                on_selection=selected,
             )
             if result.settled:
                 state["settledAt"] = _now_iso()
@@ -2440,6 +2458,8 @@ class OperationServiceMixin:
             response["runnerState"] = {"promptAcceptedAt": pi_state.get("promptAcceptedAt")}
             if pi_state.get("promptDisposition"):
                 response["runnerState"]["promptDisposition"] = pi_state["promptDisposition"]
+            if pi_state.get("prePromptSelection"):
+                response["runnerState"]["prePromptSelection"] = pi_state["prePromptSelection"]
         response["operation_source"] = "durable_queue"
         response["operationSource"] = "durable_queue"
         response["lease_state"] = self._operation_lease_state(latest)
@@ -3140,7 +3160,8 @@ def _resource_keys_value(value: Any) -> list[str]:
 def _require_same_operation_submission(
     operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any], *, resolved_pi_cwd: str | None = None,
 ) -> None:
-    if _operation_request_from_row(operation).get("runner", "codex_app_server") != runner:
+    request = _operation_request_from_row(operation)
+    if request.get("runner", "codex_app_server") != runner:
         raise invalid_argument("This client_request_id already belongs to a different runner.")
     if runner != "pi_rpc":
         return
@@ -3158,6 +3179,8 @@ def _require_same_operation_submission(
         or (requested_cwd and path_key(requested_cwd) != path_key(operation["cwd"]))
     ):
         raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
+    if any(args.get(key) != request.get(key) for key in PI_SELECTION_FIELDS):
+        raise invalid_argument("This client request ID belongs to a different Pi selection.")
 
 
 def _thread_mode_value(value: Any, *, operation_type: str) -> str:
