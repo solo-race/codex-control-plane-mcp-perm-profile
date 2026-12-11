@@ -148,6 +148,42 @@ class OperationLeaseStorageTests(unittest.TestCase):
         self.assertIsNotNone(second)
         self.assertEqual("worker-2", second["lease_owner"])
 
+    def test_startable_batches_leave_codex_steers_in_the_ordinary_fifo(self) -> None:
+        with TemporaryDirectory() as tmp:
+            storage = McpStorage(Path(tmp) / "mcp.sqlite")
+            storage.connect()
+            try:
+                for operation_id, second, operation_type, runner in (
+                    ("codex-explicit", 2, "steer_turn", "codex_app_server"),
+                    ("pi-newer", 6, "steer_turn", "pi_rpc"),
+                    ("codex-prompt", 1, "start_chat", None),
+                    ("pi-older", 5, "steer_turn", "pi_rpc"),
+                    ("codex-legacy", 3, "steer_turn", None),
+                    ("codex-tail", 4, "start_chat", None),
+                    ("pi-tail", 7, "steer_turn", "pi_rpc"),
+                    ("pi-attempted", 0, "steer_turn", "pi_rpc"),
+                ):
+                    operation = _storage_operation_row(
+                        operation_id,
+                        operation_type=operation_type,
+                        request={"runner": runner} if runner else None,
+                        updated_at=f"2026-05-25T00:00:{second:02d}+00:00",
+                    )
+                    if operation_id == "pi-attempted":
+                        operation["attempt_count"] = 1
+                    storage.create_operation(operation)
+
+                kwargs = {"now": "2026-05-25T00:01:00+00:00", "limit": 3, "worker_id": "worker-1"}
+                ordinary = ["codex-prompt", "codex-explicit", "codex-legacy"]
+                self.assertEqual(["pi-older", "pi-newer", "pi-tail", *ordinary], [
+                    row["operation_id"] for row in storage.list_startable_operations(**kwargs)
+                ])
+                self.assertEqual(ordinary, [
+                    row["operation_id"] for row in storage.list_startable_operations(**kwargs, pi_enabled=False)
+                ])
+            finally:
+                storage.close()
+
     def test_operation_lease_rejects_config_fingerprint_mismatch(self) -> None:
         with TemporaryDirectory() as tmp:
             storage = McpStorage(Path(tmp) / "mcp.sqlite")

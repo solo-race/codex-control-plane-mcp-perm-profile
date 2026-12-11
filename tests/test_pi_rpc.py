@@ -517,9 +517,11 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("queued", (await self.status(first_id))["status"])
         self.assertNotIn(first_id, other_worker.service._operation_tasks)
 
-        await self.worker._schedule_startable_operations()
         try:
-            await self.wait_fixture("first-steer-received")
+            with patch.object(self.worker_service, "_validate_pi_cwd", wraps=self.worker_service._validate_pi_cwd) as validate_cwd:
+                await self.worker._schedule_startable_operations()
+                await self.wait_fixture("first-steer-received")
+                validate_cwd.assert_not_called()
             pending = await self.status(first_id)
             self.assertEqual("pending", pending["steerState"]["outcome"])
             self.assertFalse(pending["steerState"]["accepted"])
@@ -579,6 +581,63 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         receipt = await self.wait_status(steer_id, "failed")
         self.assertEqual("unknown", receipt["steerState"]["outcome"])
         self.assertEqual(["get_state", "prompt", "steer"], [command["type"] for command in self.commands()])
+
+    async def test_foreign_pi_steers_do_not_fill_batch_or_write_scheduling(self) -> None:
+        other_worker = CentralWorker(self.service("worker"))
+        other_worker.service.config.max_active_turns_global = 1
+        target = await self.start_steer_target()
+        storage = other_worker.service.storage
+        foreign = {}
+        for index in range(50):
+            steer = await self.submit_steer(target, f"foreign steer {index}")
+            self.assertEqual("queued", steer["status"])
+            steer_id = steer["operationId"]
+            foreign[steer_id] = storage.get_operation_scheduling(steer_id)
+        next_prompt = await self.submit("next prompt", dedup_policy="idempotency_only")
+
+        await other_worker._schedule_startable_operations()
+
+        self.assertEqual("global_slot_limit", storage.get_operation_scheduling(next_prompt["operationId"])["queued_reason"])
+        for steer_id, before in foreign.items():
+            self.assertEqual(before, storage.get_operation_scheduling(steer_id))
+            self.assertEqual(0, storage.get_operation(steer_id)["attempt_count"])
+            self.assertNotIn(steer_id, other_worker.service._operation_tasks)
+        self.assertEqual(["get_state", "prompt"], [command["type"] for command in self.commands()])
+
+    async def test_owned_pi_steer_batch_leaves_room_for_an_ordinary_prompt_in_the_same_pass(self) -> None:
+        config = self.worker_service.config
+        config.max_active_turns_global = 2
+        config.max_active_turns_per_project = 2
+        config.max_active_turns_per_agent = 2
+        fake = FakeAppServer(self.worker_service.storage, first_message=None)
+        self.worker_service._app_server = fake  # type: ignore[assignment]
+        target = await self.start_steer_target()
+        prompt = await self.submit("ordinary prompt", runner="codex_app_server", sandbox="read-only")
+        self.assertEqual("queued", prompt["status"])
+        # One more than the batch size also checks that the ordinary lane
+        # cannot pick up the leftover Pi steer.
+        steers = []
+        for _ in range(51):
+            steer = await self.submit_steer(target, "reject steer")
+            self.assertEqual("queued", steer["status"])
+            steers.append(steer["operationId"])
+
+        await self.worker._schedule_startable_operations()
+
+        self.assertEqual([*steers[:50], prompt["operationId"]], [
+            operation_id for operation_id in self.worker_service._operation_tasks
+            if operation_id != target["operationId"]
+        ])
+        await self.wait_status(prompt["operationId"], "running")
+        self.assertEqual(1, len(fake.turn_start_calls))
+        for steer_id in steers[:50]:
+            receipt = await self.wait_status(steer_id, "failed")
+            self.assertEqual("rejected", receipt["steerState"]["outcome"])
+            self.assertEqual(1, receipt["attemptCount"])
+        tail = await self.status(steers[-1])
+        self.assertEqual("queued", tail["status"])
+        self.assertEqual(0, tail["attemptCount"])
+        self.assertEqual(50, sum(command["type"] == "steer" for command in self.commands()))
 
     async def test_registered_steer_route_is_not_starved_by_slot_blocked_prompts(self) -> None:
         self.worker_service.config.max_active_turns_global = 1

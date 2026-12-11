@@ -1983,7 +1983,7 @@ class OperationServiceMixin:
             include_events=bool(args.get("include_events", False)),
         )
 
-    def _schedule_operation_if_needed(self, operation: dict[str, Any]) -> None:
+    def _schedule_operation_if_needed(self, operation: dict[str, Any], *, affinity_checked: bool = False) -> None:
         operation_id = str(operation.get("operation_id") or "")
         if not operation_id:
             return
@@ -1995,7 +1995,7 @@ class OperationServiceMixin:
             return
         if self._operation_config_mismatch(operation):
             return
-        if not self._can_schedule_pi_steer_here(operation):
+        if not affinity_checked and not self._can_schedule_pi_steer_here(operation):
             return
         task = self._operation_tasks.get(operation_id)
         if task is not None and not task.done():
@@ -2031,8 +2031,9 @@ class OperationServiceMixin:
             worker_config_fingerprint=self._config_fingerprint,
             allow_cross_config_recovery=self._allow_cross_config_recovery,
             pi_enabled=self._pi_runner is not None,
+            worker_id=self._worker_owner,
         ):
-            self._schedule_operation_if_needed(operation)
+            self._schedule_operation_if_needed(operation, affinity_checked=True)
 
     async def _operation_heartbeat_loop(self, operation_id: str) -> None:
         while True:
@@ -2422,12 +2423,10 @@ class OperationServiceMixin:
         outcome, disposition, error = "not_sent", None, None
         try:
             target = self._validate_pi_steer_target(thread_id=thread_id, turn_id=turn_id)
-            if (
-                target["lease_owner"] != self._worker_owner
-                or target["project_id"] != operation["project_id"]
-                or target["cwd"] != self._validate_pi_cwd(operation["cwd"], bound=True)
-            ):
-                raise invalid_argument("The Pi steer target is not bound to this project and worker.")
+            # Submission bound project/cwd to this target. Steer only writes to
+            # the process already running that turn; it does not open the cwd.
+            if target["lease_owner"] != self._worker_owner:
+                raise invalid_argument("The Pi steer target is not bound to this worker.")
             timeout = _bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200)
             self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
             outcome = "unknown"

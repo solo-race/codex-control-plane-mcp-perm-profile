@@ -181,12 +181,8 @@ class CentralWorker:
 
     async def _schedule_startable_operations(self) -> None:
         now = _now_iso()
-        steers: dict[str, dict[str, Any]] = {}
         if self.service._pi_runner is not None:
             self.service.storage.fail_expired_pi_operations(now=now)
-            # A fixed batch of slot-blocked prompts must not hide controls
-            # addressed to the Pi process already occupying a slot.
-            steers = {row["operation_id"]: row for row in self._startable_pi_steers(now)}
         codex_backpressure = self._app_server_backpressure()
         operations = self.service.storage.list_startable_operations(
             now=now,
@@ -194,10 +190,11 @@ class CentralWorker:
             worker_config_fingerprint=self.service._config_fingerprint,
             allow_cross_config_recovery=self.service._allow_cross_config_recovery,
             pi_enabled=self.service._pi_runner is not None,
+            worker_id=self.worker_id,
         )
-        for operation in [*steers.values(), *(row for row in operations if row["operation_id"] not in steers)]:
+        for operation in operations:
             operation_id = str(operation.get("operation_id") or "")
-            if not operation_id or not self.service._can_schedule_pi_steer_here(operation):
+            if not operation_id:
                 continue
             task = self.service._operation_tasks.get(operation_id)
             if task is not None and not task.done():
@@ -233,29 +230,7 @@ class CentralWorker:
                 slot_claim=decision["slotClaim"],
                 scheduled_at=_now_iso(),
             )
-            self.service._schedule_operation_if_needed(operation)
-
-    def _startable_pi_steers(self, now: str) -> list[dict[str, Any]]:
-        rows = self.service.storage.connection.execute(
-            """
-            SELECT steer.*
-              FROM codex_operations AS steer
-              LEFT JOIN codex_operations AS target
-                ON target.operation_id = substr(steer.request_json ->> 'expected_turn_id', 4)
-               AND target.status = 'running' AND target.lease_expires_at > ?
-             WHERE steer.operation_type = 'steer_turn' AND steer.status = 'queued'
-               AND steer.request_json ->> 'runner' = 'pi_rpc'
-               AND steer.attempt_count = 0
-               AND (steer.next_attempt_at IS NULL OR steer.next_attempt_at <= ?)
-               AND (steer.lease_owner IS NULL OR steer.lease_expires_at IS NULL OR steer.lease_expires_at <= ?)
-               AND (target.lease_owner IS NULL OR target.lease_owner = ?)
-               AND (? OR steer.submitter_config_fingerprint IS NULL OR steer.submitter_config_fingerprint = ?)
-             ORDER BY steer.updated_at
-             LIMIT 50
-            """,
-            (now, now, now, self.worker_id, self.service._allow_cross_config_recovery, self.service._config_fingerprint),
-        )
-        return [dict(row) for row in rows]
+            self.service._schedule_operation_if_needed(operation, affinity_checked=True)
 
     def _store_command_status_snapshot(self, command_type: str, result: dict[str, Any]) -> None:
         if command_type != "codex_get_runtime_capabilities":
