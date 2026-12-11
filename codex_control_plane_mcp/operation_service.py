@@ -1412,6 +1412,11 @@ class OperationServiceMixin:
             self._validate_pi_submission(args, operation_type)
         elif any(args.get(key) is not None for key in PI_SELECTION_FIELDS):
             raise invalid_argument("provider, model_id and thinking_level are only supported by pi_rpc.")
+        cwd_receipt = {}
+        if is_pi and operation_type == "start_chat" and (submitted_cwd := _optional_string(args.get("cwd"))):
+            # Success confirms the caller's cwd matched the registered project.
+            # A digest lets clients verify this without unredacting local paths.
+            cwd_receipt["acceptedCwdSha256"] = hashlib.sha256(submitted_cwd.encode("utf-8")).hexdigest()
         model = _optional_string(args.get("model"))
         reasoning_effort = _optional_string(args.get("reasoning_effort"))
         if operation_type == "steer_turn" and (model is not None or reasoning_effort is not None):
@@ -1454,9 +1459,9 @@ class OperationServiceMixin:
                 )
                 status["idempotent"] = True
                 status["idempotencyScope"] = "operation"
-                return status
+                return {**status, **cwd_receipt}
 
-        if operation_type == "start_chat" and not _optional_string(args.get("project_id")):
+        if operation_type == "start_chat" and not is_pi and not _optional_string(args.get("project_id")):
             raise invalid_argument("codex_submit_task start_chat requires project_id")
         if operation_type == "send_message" and not _optional_string(args.get("chat_id")):
             raise invalid_argument("codex_submit_task send_message requires chat_id")
@@ -1748,7 +1753,9 @@ class OperationServiceMixin:
                 if prompt_submission_id:
                     self.storage.update_prompt_submission(prompt_submission_id, status="failed", updated_at=_now_iso())
                 _require_same_operation_submission(
-                    operation, runner, operation_type, args, resolved_pi_cwd=project_path if is_pi else None,
+                    operation, runner, operation_type,
+                    {**args, "project_id": project_id} if is_pi and operation_type == "start_chat" else args,
+                    resolved_pi_cwd=project_path if is_pi else None,
                 )
             self.storage._sqlite_retry(
                 lambda: self._ensure_operation_scheduling(
@@ -1777,7 +1784,7 @@ class OperationServiceMixin:
         status = self._operation_status_payload(operation, last_messages=10, message_max_chars=8000)
         status["idempotent"] = not created
         status.update(self._dedup_metadata_for_result(dedup_metadata))
-        return status
+        return {**status, **cwd_receipt}
 
     def _validate_pi_submission(self, args: dict[str, Any], operation_type: str) -> None:
         if self._pi_runner is None:
@@ -1821,10 +1828,19 @@ class OperationServiceMixin:
         if operation_type == "start_chat":
             if chat_id is not None:
                 raise invalid_argument("pi_rpc start_chat creates a new session; omit chat_id.")
-            if not project_id:
-                raise invalid_argument("codex_submit_task start_chat requires project_id")
             chat_id = f"pi:{operation_id}"
-            project_path = self._registered_pi_project_path(project_id)
+            if project_id:
+                project_path = self._registered_pi_project_path(project_id)
+            else:
+                requested_cwd = _optional_string(cwd)
+                if not requested_cwd or not Path(requested_cwd).is_absolute() or not Path(requested_cwd).is_dir():
+                    raise invalid_argument("Pi start_chat without project_id requires an existing absolute cwd.")
+                matches = self.catalog.registered_projects_at(requested_cwd)
+                if not matches:
+                    raise project_not_found(requested_cwd)
+                if len(matches) > 1:
+                    raise invalid_argument("Multiple registered Pi projects match cwd; supply project_id.")
+                project_id, project_path = matches[0].project_id, matches[0].path
         else:
             if not chat_id:
                 raise invalid_argument("codex_submit_task send_message requires chat_id")
@@ -3167,11 +3183,14 @@ def _require_same_operation_submission(
         return
     chat_id = _optional_string(args.get("chat_id"))
     project_id = _optional_string(args.get("project_id"))
+    requested_cwd = _optional_string(args.get("cwd"))
     if operation_type == "start_chat":
-        same_target = chat_id is None and project_id == operation["project_id"]
+        same_target = chat_id is None and (
+            project_id == operation["project_id"] if project_id is not None
+            else bool(requested_cwd and Path(requested_cwd).is_absolute())
+        )
     else:
         same_target = chat_id == operation["thread_id"] and project_id in (None, operation["project_id"])
-    requested_cwd = args.get("cwd")
     if (
         operation["operation_type"] != operation_type
         or not same_target

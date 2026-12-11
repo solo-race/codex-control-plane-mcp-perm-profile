@@ -407,6 +407,10 @@ class ProjectChatCatalog:
         # Native execution needs the current registry, not a cached/discovered project.
         return next((project for project in self._projects_from_registry() if project.project_id == project_id), None)
 
+    def registered_projects_at(self, cwd: str) -> list[Project]:
+        key = path_key(cwd)
+        return [project for project in self._projects_from_registry() if project.normalized_path_key == key]
+
     def _resolve_project_ref(self, project_ref: str | None, *, allow_refresh: bool = True) -> Project | None:
         ref = str(project_ref or "").strip()
         if not ref:

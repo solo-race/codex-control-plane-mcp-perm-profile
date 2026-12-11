@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -142,6 +143,57 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["first", "second", "third"], [
             c["message"] for c in self.commands() if c["type"] == "prompt"
         ])
+
+    async def test_start_chat_resolves_exact_registered_cwd_and_reuses_the_operation(self) -> None:
+        self.project_id = "registered-project-key"
+        self.register(self.project)
+        args = {"project_id": None, "cwd": str(self.project) + os.sep + ".", "client_request_id": "pi-cwd"}
+        first = await self.submit("read README.md", **args)
+        self.assertEqual("queued", first["status"])
+        self.assertEqual(self.project_id, first["projectId"])
+        stored = self.client.storage.get_operation(first["operationId"])
+        self.assertEqual(str(self.project.resolve()), stored["cwd"])
+        self.assertNotEqual(stored["cwd"], first["cwd"])
+        digest = hashlib.sha256(args["cwd"].encode("utf-8")).hexdigest()
+        self.assertEqual(digest, first["acceptedCwdSha256"])
+
+        self.registry.write_text("[]")
+        replay = await self.submit("read README.md", **args)
+        self.assertEqual(first["operationId"], replay["operationId"])
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual(digest, replay["acceptedCwdSha256"])
+
+        wrong_cwd = await self.submit("read README.md", **{**args, "cwd": str(self.root)})
+        self.assertEqual("INVALID_ARGUMENT", wrong_cwd["error"]["code"])
+        no_cwd = await self.submit("read README.md", **{**args, "cwd": None})
+        self.assertEqual("INVALID_ARGUMENT", no_cwd["error"]["code"])
+        self.assertFalse((self.root / "launches").exists())
+
+    async def test_start_chat_does_not_guess_unregistered_or_ambiguous_cwd(self) -> None:
+        child = self.project / "child"
+        child.mkdir()
+        for cwd, code in (
+            (None, "INVALID_ARGUMENT"),
+            ("Project", "INVALID_ARGUMENT"),
+            (str(child), "CODEX_PROJECT_NOT_FOUND"),
+            (str(self.root), "CODEX_PROJECT_NOT_FOUND"),
+        ):
+            with self.subTest(cwd=cwd):
+                result = await self.submit("read README.md", project_id=None, cwd=cwd)
+                self.assertEqual(code, result["error"]["code"])
+
+        entries = json.loads(self.registry.read_text())
+        self.registry.write_text(json.dumps([*entries, {
+            "project_id": "second-project-key", "root_path": str(self.project),
+        }]))
+        ambiguous = await self.submit("read README.md", project_id=None, cwd=str(self.project))
+        self.assertEqual("INVALID_ARGUMENT", ambiguous["error"]["code"])
+        self.assertIn("Multiple registered Pi projects", ambiguous["error"]["message"])
+
+        override = await self.submit("read README.md", cwd=str(self.project))
+        self.assertEqual(self.project_id, override["projectId"])
+        self.assertEqual("queued", override["status"])
+        self.assertFalse((self.root / "launches").exists())
 
     async def test_native_selection_is_applied_before_prompt_and_inherited_on_resume(self) -> None:
         chat = {}

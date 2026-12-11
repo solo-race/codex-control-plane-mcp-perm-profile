@@ -649,7 +649,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_id": {
                     "type": ["string", "null"],
                     "default": None,
-                    "description": "Project reference for start_chat and other project-scoped operations. Prefer the canonical projectId returned by codex_list_projects; the listed project name or full project path are also accepted and canonicalized before durable writes.",
+                    "description": "Project reference. Codex accepts the listed ID, name, or path. For Pi start_chat, pass a registered project ID or omit it and supply the unique registered absolute cwd.",
                 },
                 "chat_id": {"type": ["string", "null"], "default": None},
                 "thread_id": {

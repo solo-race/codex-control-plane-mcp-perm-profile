@@ -515,7 +515,11 @@ MCP process and the worker. Without this setting, Pi is disabled. Calls without
 `runner` still use Codex.
 
 1. Call `codex_submit_task` with `runner="pi_rpc"`, `operation_type="start_chat"`,
-   an allowlisted `project_id` from the project registry, and the prompt text as `message`.
+   and the prompt text as `message`. Supply the registered absolute directory as
+   `cwd`: it must match exactly one allowlisted project in the registry.
+   An explicit registered `project_id` remains supported, including to choose
+   between registrations for the same directory. If both fields are supplied,
+   they must identify the same directory.
 2. Poll `codex_get_operation_status(operation_id=...)` for progress and the
    terminal result. A prompt receipt means Pi accepted the turn, not that the
    answer is ready. A native command can instead finish as `handled` without a
