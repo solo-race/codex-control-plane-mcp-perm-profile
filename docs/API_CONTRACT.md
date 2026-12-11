@@ -230,10 +230,10 @@ talks to this server over the standard MCP protocol.
 
 The daemon mode keeps one MCP stdio subprocess alive:
 
-```powershell
-python .\scripts\external_mcp_client.py daemon-start
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_code_change
-python .\scripts\external_mcp_client.py run-live-test --scenario baseline --archive-report
+```text
+python scripts/external_mcp_client.py daemon-start
+python scripts/external_mcp_client.py daemon-restart-mcp --reason after_code_change
+python scripts/external_mcp_client.py run-live-test --scenario baseline --archive-report
 ```
 
 `daemon-restart-mcp` restarts only the MCP subprocess owned by the external
@@ -1099,8 +1099,8 @@ Read/status tools may return these source values in addition to older values:
 
 Legacy `_kb_history` remains a fallback, but public installations should use:
 
-```powershell
-codex-control-plane-mcp-hooks install --state-db <PATH>
+```text
+codex-control-plane-mcp-hooks install --state-db "<PATH>"
 ```
 
 The hook installer stores `stateDb` as an absolute path even when `<PATH>` is

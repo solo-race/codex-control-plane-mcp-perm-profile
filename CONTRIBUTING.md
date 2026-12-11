@@ -4,17 +4,36 @@ Thanks for helping improve `codex-control-plane-mcp`.
 
 ## Development setup
 
-```powershell
+Use Python 3.11 or newer. If Linux/macOS only provides `python3`, use it
+to create the virtual environment.
+
+```text
 git clone https://github.com/aresyn/codex-control-plane-mcp.git
 cd codex-control-plane-mcp
-py -m venv .venv
+python -m venv .venv
+```
+
+**Bash (Linux/macOS):**
+
+```bash
+source .venv/bin/activate
+```
+
+**PowerShell (Windows, `pwsh`):**
+
+```powershell
 .\.venv\Scripts\Activate.ps1
+```
+
+Then, in either shell:
+
+```text
 python -m pip install -e ".[dev]"
 ```
 
 Run the core checks before sending a pull request:
 
-```powershell
+```text
 python -m pytest -q
 python -m compileall -q codex_control_plane_mcp tests scripts
 git diff --check

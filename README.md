@@ -114,31 +114,51 @@ mutate Codex internal SQLite databases or transcript files.
 
 ## Install
 
+Commands without a shell label work in both Bash and PowerShell. Use Python
+3.11 or newer. If Linux/macOS provides only `python3`, use it in place of
+`python` outside an activated virtual environment.
+
 Recommended:
 
-```powershell
+```text
 pipx install codex-control-plane-mcp
 ```
 
 Or run directly:
 
-```powershell
+```text
 uvx codex-control-plane-mcp
 ```
 
 From GitHub:
 
-```powershell
+```text
 python -m pip install "codex-control-plane-mcp @ git+https://github.com/aresyn/codex-control-plane-mcp.git"
 ```
 
 For local development:
 
-```powershell
+```text
 git clone https://github.com/aresyn/codex-control-plane-mcp.git
 cd codex-control-plane-mcp
-py -m venv .venv
+python -m venv .venv
+```
+
+**Bash (Linux/macOS):**
+
+```bash
+source .venv/bin/activate
+```
+
+**PowerShell (Windows, `pwsh`):**
+
+```powershell
 .\.venv\Scripts\Activate.ps1
+```
+
+Then, in either shell:
+
+```text
 python -m pip install -e ".[dev]"
 python -m pytest -q
 ```
@@ -147,8 +167,8 @@ python -m pytest -q
 
 After installation, generate a config:
 
-```powershell
-codex-control-plane-mcp-admin init --state-db .\state\codex-mcp-state.sqlite3 --projects-root C:\Users\you\Projects
+```text
+codex-control-plane-mcp-admin init --state-db state/codex-mcp-state.sqlite3 --projects-root "$HOME/Projects"
 ```
 
 Minimal stdio entry:
@@ -170,14 +190,14 @@ local checkouts, installed packages, and central worker mode are available in
 
 Run the MCP stdio server:
 
-```powershell
+```text
 codex-control-plane-mcp
 ```
 
 Or run it as a module:
 
-```powershell
-py -m codex_control_plane_mcp.server
+```text
+python -m codex_control_plane_mcp.server
 ```
 
 ## Central worker mode
@@ -197,6 +217,15 @@ Recommended local shape:
 
 Worker command:
 
+**Bash (Linux/macOS):**
+
+```bash
+export CODEX_MCP_EXECUTION_MODE="worker"
+codex-control-plane-mcp-worker
+```
+
+**PowerShell (Windows, `pwsh`):**
+
 ```powershell
 $env:CODEX_MCP_EXECUTION_MODE = "worker"
 codex-control-plane-mcp-worker
@@ -204,13 +233,13 @@ codex-control-plane-mcp-worker
 
 Safe observation mode, useful before switching a live gateway:
 
-```powershell
+```text
 codex-control-plane-mcp-worker --observe
 ```
 
 Concurrency defaults:
 
-```powershell
+```text
 CODEX_MCP_MAX_ACTIVE_TURNS_GLOBAL=4
 CODEX_MCP_MAX_ACTIVE_TURNS_PER_PROJECT=3
 CODEX_MCP_MAX_ACTIVE_TURNS_PER_AGENT=3
@@ -248,8 +277,8 @@ not create another operation for the same work while either action is returned.
 The admin helper can generate a fuller client config, install hooks, and run a
 protocol smoke:
 
-```powershell
-codex-control-plane-mcp-admin init --state-db .\state\codex-mcp-state.sqlite3 --projects-root C:\Users\you\Projects
+```text
+codex-control-plane-mcp-admin init --state-db state/codex-mcp-state.sqlite3 --projects-root "$HOME/Projects"
 ```
 
 The command prints a JSON block you can copy into an MCP client config. It does
@@ -257,8 +286,8 @@ not print secrets or private prompts.
 
 You can also install only the Codex hooks:
 
-```powershell
-codex-control-plane-mcp-hooks install --state-db .\state\codex-mcp-state.sqlite3
+```text
+codex-control-plane-mcp-hooks install --state-db state/codex-mcp-state.sqlite3
 codex-control-plane-mcp-hooks status
 codex-control-plane-mcp-hooks doctor
 ```
@@ -764,11 +793,22 @@ More permissive per-call values, such as `workspace-write`, are passed through.
 
 Example:
 
+**Bash (Linux/macOS):**
+
+```bash
+export CODEX_CONTROL_PLANE_MCP_CONFIG="$PWD/examples/codex-control-plane-mcp.config.json"
+export CODEX_MCP_DEFAULT_SANDBOX="read-only"
+export CODEX_MCP_DEFAULT_APPROVAL_POLICY="on-request"
+python -m codex_control_plane_mcp.server
+```
+
+**PowerShell (Windows, `pwsh`):**
+
 ```powershell
-$env:CODEX_CONTROL_PLANE_MCP_CONFIG = Join-Path (Get-Location) "examples\codex-control-plane-mcp.config.json"
+$env:CODEX_CONTROL_PLANE_MCP_CONFIG = "$PWD/examples/codex-control-plane-mcp.config.json"
 $env:CODEX_MCP_DEFAULT_SANDBOX = "read-only"
 $env:CODEX_MCP_DEFAULT_APPROVAL_POLICY = "on-request"
-py -m codex_control_plane_mcp.server
+python -m codex_control_plane_mcp.server
 ```
 
 See [examples/codex-control-plane-mcp.config.json](examples/codex-control-plane-mcp.config.json).
@@ -822,7 +862,7 @@ interaction state. Terminal statuses are explicit.
 
 Fast local checks:
 
-```powershell
+```text
 python -m pytest -q
 python -m compileall -q codex_control_plane_mcp tests scripts
 git diff --check
@@ -830,28 +870,29 @@ git diff --check
 
 Protocol-only MCP smoke:
 
-```powershell
-python .\scripts\mcp_live_smoke.py --scenario protocol
+```text
+python scripts/mcp_live_smoke.py --scenario protocol
 ```
 
-Safe live smoke with real Codex Desktop/app-server:
+Safe live smoke with real Codex Desktop/app-server (replace `<PROJECT_ROOT>`
+with your local project path):
 
-```powershell
-python .\scripts\mcp_live_smoke.py --scenario safe-operation --cwd <PROJECT_ROOT>
+```text
+python scripts/mcp_live_smoke.py --scenario safe-operation --cwd "<PROJECT_ROOT>"
 ```
 
 Full live regression:
 
-```powershell
-python .\scripts\mcp_live_smoke.py --scenario full --safe-restart --cwd <PROJECT_ROOT>
+```text
+python scripts/mcp_live_smoke.py --scenario full --safe-restart --cwd "<PROJECT_ROOT>"
 ```
 
 External MCP client for development and long live tests:
 
-```powershell
-python .\scripts\external_mcp_client.py daemon-start
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_code_change
-python .\scripts\external_mcp_client.py run-live-test --scenario full --archive-report
+```text
+python scripts/external_mcp_client.py daemon-start
+python scripts/external_mcp_client.py daemon-restart-mcp --reason after_code_change
+python scripts/external_mcp_client.py run-live-test --scenario full --archive-report
 ```
 
 Use the external client when you need to test the current checkout as a real MCP
@@ -870,7 +911,7 @@ positioning, see [docs/PUBLICATION_GUIDE.md](docs/PUBLICATION_GUIDE.md).
 
 Build locally:
 
-```powershell
+```text
 python -m pip install build
 python -m build
 ```
@@ -880,13 +921,13 @@ bundled Codex hook module.
 
 The normal install path is:
 
-```powershell
+```text
 pipx install codex-control-plane-mcp
 ```
 
 or:
 
-```powershell
+```text
 uvx codex-control-plane-mcp
 ```
 

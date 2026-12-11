@@ -1,12 +1,15 @@
 # Release checklist
 
 Use this checklist before tagging a public release or pushing a public snapshot.
+Commands without a shell label work in Bash and PowerShell. If your system
+provides only `python3`, use it in place of `python` outside an activated
+virtual environment.
 
 ## Public hygiene
 
 Run before release:
 
-```powershell
+```text
 git status --short --ignored
 git ls-files
 git ls-files .codex/config.toml
@@ -28,7 +31,7 @@ history.
 
 Run from the repository root:
 
-```powershell
+```text
 python -m pytest -q
 python -m compileall -q codex_control_plane_mcp tests scripts
 python -m build
@@ -46,8 +49,8 @@ Expected result:
 
 Run:
 
-```powershell
-python .\scripts\mcp_live_smoke.py --scenario protocol
+```text
+python scripts/mcp_live_smoke.py --scenario protocol
 ```
 
 Expected result:
@@ -65,8 +68,8 @@ Expected result:
 
 Run after installing the package in the target environment:
 
-```powershell
-codex-control-plane-mcp-hooks install --state-db .\state\codex-mcp-state.sqlite3
+```text
+codex-control-plane-mcp-hooks install --state-db state/codex-mcp-state.sqlite3
 codex-control-plane-mcp-hooks status
 codex-control-plane-mcp-hooks doctor
 ```
@@ -87,15 +90,15 @@ Use only safe prompts with the marker `MCP LIVE TEST / DO NOT MODIFY FILES`.
 
 Recommended:
 
-```powershell
-python .\scripts\mcp_live_smoke.py --scenario safe-operation --cwd <PROJECT_ROOT>
+```text
+python scripts/mcp_live_smoke.py --scenario safe-operation --cwd "<PROJECT_ROOT>"
 ```
 
 For a full regression, run only when app-server is healthy and no important work
 is active:
 
-```powershell
-python .\scripts\mcp_live_smoke.py --scenario full --safe-restart --cwd <PROJECT_ROOT>
+```text
+python scripts/mcp_live_smoke.py --scenario full --safe-restart --cwd "<PROJECT_ROOT>"
 ```
 
 Expected live checks:
@@ -140,7 +143,7 @@ Every completed iteration must end with a commit.
 
 Before the final report:
 
-```powershell
+```text
 git status --short
 ```
 
@@ -149,23 +152,51 @@ files may remain untracked or modified. The public export snapshot must be clean
 
 ## Packaging
 
-Build and inspect the release artifacts:
+Build the release artifacts:
 
-```powershell
+```text
 python -m pip install build
 python -m build
+```
+
+Inspect the files in `dist` and note the wheel filename for this release.
+
+**Bash (Linux/macOS):**
+
+```bash
+ls dist
+```
+
+**PowerShell (Windows, `pwsh`):**
+
+```powershell
 Get-ChildItem dist
 ```
 
-Install in a clean virtual environment and verify scripts:
+Create a clean virtual environment:
+
+```text
+python -m venv .venv-release
+```
+
+Activate it in **Bash (Linux/macOS)**:
+
+```bash
+source .venv-release/bin/activate
+```
+
+Or in **PowerShell (Windows, `pwsh`)**:
 
 ```powershell
-py -m venv .venv-release
 .\.venv-release\Scripts\Activate.ps1
-$wheel = Get-ChildItem -LiteralPath .\dist -Filter "codex_control_plane_mcp-*-py3-none-any.whl" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-python -m pip install $($wheel.FullName)
+```
+
+Then, in either shell, replace `<VERSION>` with the version in the wheel filename:
+
+```text
+python -m pip install "dist/codex_control_plane_mcp-<VERSION>-py3-none-any.whl"
 python -c "import codex_control_plane_mcp; print(codex_control_plane_mcp.__version__)"
-codex-control-plane-mcp-hooks status --codex-home .\tmp-codex-home
+codex-control-plane-mcp-hooks status --codex-home tmp-codex-home
 codex-control-plane-mcp-admin print-config
 ```
 
@@ -186,7 +217,7 @@ verification instead of expecting a long `--help` screen.
 If a client does not see a new tool:
 
 - restart/reconnect the MCP server
-- run `python .\scripts\mcp_live_smoke.py --scenario protocol`
+- run `python scripts/mcp_live_smoke.py --scenario protocol`
 - compare `codex_health_summary.version.toolSurfaceHash`
 
 If app-server appears stuck:
