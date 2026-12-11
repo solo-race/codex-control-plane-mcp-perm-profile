@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 
@@ -21,22 +22,32 @@ def assistant(text, **fields):
 
 
 args = sys.argv[1:]
-path = Path(args[args.index("--session") + 1])
-root = path.parents[2]
 cwd = Path.cwd()
-assert args == ["--mode", "rpc", "--session", str(path)]
+root = cwd.parent
 assert cwd == root / "Project"
-assert os.environ["PI_CODING_AGENT_DIR"] == str(root / "selected-pi-agent")
+config = Path(os.environ["PI_CODING_AGENT_DIR"])
+assert config == root / "selected-pi-agent"
+if args == ["--mode", "rpc"]:
+    path = config / "sessions" / cwd.name / f"{uuid.uuid4()}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+else:
+    assert args[:3] == ["--mode", "rpc", "--session"] and len(args) == 4
+    path = Path(args[3])
+    assert path.is_file()
 model = {"provider": "fixture", "id": "default"}
 thinking_level = "low"
 history = []
+name = None
 if path.is_file():
     header, *history = path.read_text().splitlines()
     saved = json.loads(header)
     model = saved["model"]
     thinking_level = saved["thinkingLevel"]
+    name = saved.get("name")
 with (root / "launches").open("a") as log:
     log.write(f"{os.getpid()}\n")
+with (root / "launch-args").open("a") as log:
+    log.write(json.dumps(args) + "\n")
 
 
 def respond(request, **data):
@@ -79,6 +90,9 @@ for line in sys.stdin:
                 continue
             thinking_level = "medium" if model["id"] == "limited" and level == "xhigh" else level
             respond(request)
+        case "set_session_name":
+            name = request["name"]
+            respond(request)
         case "prompt":
             message = request["message"]
             if message in {"handled", "handled error", "handled rebind"}:
@@ -105,8 +119,6 @@ for line in sys.stdin:
                 emit("agent_settled", aborted=False)
                 continue
             emit("message_update", assistantMessageEvent={"type": "text_delta", "delta": "fixture progress"})
-            if message == "cancel":
-                continue
             text = None
             if message == "edit and test":
                 emit("extension_ui_request", id="info", method="notify", message="Starting work")
@@ -132,9 +144,11 @@ for line in sys.stdin:
             history.append(message)
             header = json.dumps({
                 "type": "session", "id": path.stem, "cwd": str(cwd), "model": model,
-                "thinkingLevel": thinking_level,
+                "thinkingLevel": thinking_level, "name": name,
             })
             path.write_text("\n".join([header, *history]) + "\n")
+            if message in {"cancel", "timeout"}:
+                continue
             if message == "long result":
                 text = "x" * 200_000 + "fixture end"
             if text is None:
@@ -153,3 +167,6 @@ for line in sys.stdin:
             emit("agent_settled", aborted=True)
         case _:
             raise AssertionError(request)
+
+with (root / "exits").open("a") as log:
+    log.write(f"{os.getpid()}\n")

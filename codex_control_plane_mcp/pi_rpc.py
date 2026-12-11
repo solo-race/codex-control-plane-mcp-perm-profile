@@ -28,7 +28,6 @@ class _Session:
     accepted: bool = False
     cancel_requested: bool = False
     abort_pending: bool = False
-    persisted: bool = False
 
     def send(self, command: str, request_id: str, **params: Any) -> None:
         assert self.process is not None and self.process.stdin is not None
@@ -64,10 +63,13 @@ class _Session:
             if record["type"] == "response":
                 return _response_data(record, command=command, request_id=command)
 
-    async def check_idle(self, path: Path) -> dict[str, Any]:
+    async def check_idle(self, path: Path | None) -> dict[str, Any]:
         state = await self.request("get_state")
+        session_file = state.get("sessionFile")
         if (
-            state.get("sessionFile") != str(path)
+            not isinstance(session_file, str)
+            or not Path(session_file).is_absolute()
+            or (path is not None and session_file != str(path))
             or state.get("isStreaming") is not False
             or state.get("isCompacting") is not False
             or state.get("pendingMessageCount") != 0
@@ -177,10 +179,6 @@ class PiRpcRunner:
         self.capacity = max(1, capacity)
         self._sessions: dict[str, _Session] = {}
 
-    def session_file(self, session_id: str) -> Path:
-        # Callers pass a server-generated operation UUID, never a raw client path.
-        return self.state_dir / "sessions" / f"{session_id}.jsonl"
-
     async def run(
         self,
         *,
@@ -190,14 +188,20 @@ class PiRpcRunner:
         resume: bool,
         message: str,
         timeout: int,
-        on_accepted: Callable[[str], None],
+        on_accepted: Callable[[str, Path], None],
         on_progress: Callable[[str], None],
         on_selection: Callable[[dict[str, str]], None],
+        saved_session_file: Path | None = None,
+        title: str | None = None,
         provider: str | None = None,
         model_id: str | None = None,
         thinking_level: str | None = None,
     ) -> PiTurnResult:
-        path = self.session_file(session_id)
+        path = None
+        if resume:
+            # Old operation rows have no Pi-reported path; reopen their existing
+            # file in place. Neither path comes from a client-supplied filename.
+            path = saved_session_file or self.state_dir / "sessions" / f"{session_id}.jsonl"
         session = self._sessions.get(session_id)
         if session is not None and session.operation_id is not None:
             raise PiRpcError("Another Pi turn is already active in this session.")
@@ -217,25 +221,29 @@ class PiRpcRunner:
                 await evicted.close()
             async with asyncio.timeout(timeout):
                 live = session.process is not None and session.process.returncode is None
-                persisted = _has_bound_session_file(path, cwd)
-                if resume and not persisted and (not live or session.persisted):
+                persisted = path is not None and _has_bound_session_file(path, cwd)
+                if resume and not persisted and not live:
                     raise PiRpcError("The persisted Pi session is missing; a new session was not started.")
                 if not live:
                     await self._start(session, path, cwd)
                 state = await session.check_idle(path)
+                path = Path(state["sessionFile"])
                 if not session.cancel_requested:
                     selection = await session.select(
                         path, state, provider=provider, model_id=model_id, thinking_level=thinking_level,
                     )
                     if selection:
                         on_selection(selection)
+                    if not resume and title and not session.cancel_requested:
+                        await session.request("set_session_name", name=title)
                 if session.cancel_requested:
                     result = PiTurnResult("interrupted")
                 else:
                     result = await self._turn(session, path, operation_id, message, on_accepted, on_progress)
-                # Remember a saved session even if its file disappears during the turn.
-                session.persisted = persisted or path.is_file()
-            keep = True
+                # Saved histories must have no Plane writer by the time the
+                # operation is terminal. An unsaved native command can still
+                # be followed up through the same live Plane process.
+                keep = result.status != "interrupted" and not (persisted or path.is_file())
             return result
         finally:
             if not keep:
@@ -256,13 +264,13 @@ class PiRpcRunner:
             await session.close()
         self._sessions.clear()
 
-    async def _start(self, session: _Session, path: Path, cwd: Path) -> None:
-        self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        path.parent.mkdir(mode=0o700, exist_ok=True)
+    async def _start(self, session: _Session, path: Path | None, cwd: Path) -> None:
+        args = ["--mode", "rpc"]
+        if path is not None:
+            args.extend(("--session", str(path)))
         session.process = await asyncio.create_subprocess_exec(
             str(self.executable),
-            "--mode", "rpc",
-            "--session", str(path),
+            *args,
             cwd=cwd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -276,7 +284,7 @@ class PiRpcRunner:
         path: Path,
         operation_id: str,
         message: str,
-        on_accepted: Callable[[str], None],
+        on_accepted: Callable[[str, Path], None],
         on_progress: Callable[[str], None],
     ) -> PiTurnResult:
         assert session.process is not None and session.process.stdin is not None
@@ -301,7 +309,7 @@ class PiRpcRunner:
                     disposition = data.get("disposition")
                     if disposition not in ("started", "handled"):
                         raise PiRpcError("Pi RPC did not start the requested prompt.")
-                    on_accepted(disposition)
+                    on_accepted(disposition, path)
                     if disposition == "handled":
                         await session.check_idle(path)
                         if extension_error:

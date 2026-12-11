@@ -555,9 +555,9 @@ MCP process and the worker. Without this setting, Pi is disabled. Calls without
    answer is ready. A native command can instead finish as `handled` without a
    model reply. Cancel with `codex_interrupt_turn(operation_id=...)`.
 3. For a follow-up, pass the returned `chatId` as `chat_id` with
-   `runner="pi_rpc"` and `operation_type="send_message"`. Pi reuses the live
-   process when available and otherwise reopens the saved session. If a
-   follow-up cannot reopen its session, it fails rather than starting a new chat.
+   `runner="pi_rpc"` and `operation_type="send_message"`. The worker reopens
+   the original saved history, or reuses the live process for unsaved native
+   commands. If a follow-up cannot resume, it fails rather than starting a new chat.
 
 On either `start_chat` or `send_message`, pass `provider` and `model_id`
 together to select a model available in Pi. You can also pass `thinking_level`,
@@ -581,8 +581,14 @@ This is session state, not proof that a model ran or produced a response.
 Pi binds the chat to the canonical directory at submission. The worker
 revalidates that directory before dispatch, and follow-ups use the same
 directory. Pi only resumes a saved session with a matching working directory.
-Use a private state directory for the saved sessions under `pi-rpc/`. Pi
-inherits the worker's native environment,
+New sessions use Pi's native session storage and the submitted task `title`,
+if supplied. After the operation finishes (including cancellation or timeout),
+the worker releases saved sessions. From the project's directory, use
+`pi --resume` with the same user and Pi configuration to continue any history
+Pi already wrote. Output not yet written by Pi cannot be recovered this way.
+Do not run a Plane follow-up while the session is open in the Pi CLI.
+Old sessions under the Plane state's `pi-rpc/sessions/` remain available to
+Plane follow-ups in place; they are not migrated. Pi inherits the worker's native environment,
 settings, project trust, tools, extensions, context, approvals, model and retry
 configuration; the Control Plane does not modify the native configuration or
 copy credentials. A session from the earlier text-only setup is not moved to the

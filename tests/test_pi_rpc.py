@@ -76,8 +76,17 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
     def commands(self) -> list[dict]:
         return [json.loads(line) for line in (self.root / "commands").read_text().splitlines()]
 
+    def session_files(self) -> list[Path]:
+        return list((self.root / "selected-pi-agent" / "sessions" / self.project.name).glob("*.jsonl"))
+
+    def assert_processes_reaped(self) -> None:
+        self.assertEqual(
+            (self.root / "launches").read_text().splitlines(),
+            (self.root / "exits").read_text().splitlines(),
+        )
+
     async def test_durable_dispatch_completion_followup_and_restart(self) -> None:
-        first = await self.submit("first", client_request_id="pi-first", resource_keys=["sample.py"])
+        first = await self.submit("first", title="Read the manual", client_request_id="pi-first", resource_keys=["sample.py"])
         operation = first["operationId"]
         self.assertEqual("queued", first["status"])
         self.assertEqual("pi_rpc", first["runner"])
@@ -113,6 +122,17 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         chat_id = done["chatId"]
         self.assertEqual(first["chatId"], chat_id)
         pid = (self.root / "launches").read_text().strip()
+        self.assert_processes_reaped()
+        path, = self.session_files()
+        self.assertFalse((self.root / "pi-rpc").exists())
+        self.assertNotIn(str(path), json.dumps(done))
+        self.assertEqual(
+            {"type": "set_session_name", "id": "set_session_name", "name": "Read the manual"},
+            self.commands()[1],
+        )
+        header = json.loads(path.read_text().splitlines()[0])
+        self.assertEqual("Read the manual", header["name"])
+        self.assertEqual(str(self.project.resolve()), header["cwd"])
         self.assertEqual(f"{pid}:first", done["finalReport"]["text"])
         self.assertTrue(done["latestReportHash"])
         self.assertEqual([], self.worker_service.storage.list_resource_locks(operation_id=operation))
@@ -122,8 +142,14 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         done = await self.wait_status(second["operationId"], "completed")
         self.assertEqual(chat_id, done["chatId"])
         self.assertNotEqual(running["turnId"], done["turnId"])
-        self.assertEqual(f"{pid}:first|second", done["finalReport"]["text"])
-        self.assertEqual(["get_state", "prompt", "get_state", "prompt"], [c["type"] for c in self.commands()])
+        first_pid, second_pid = (self.root / "launches").read_text().splitlines()
+        self.assertNotEqual(first_pid, second_pid)
+        self.assert_processes_reaped()
+        self.assertEqual(f"{second_pid}:first|second", done["finalReport"]["text"])
+        self.assertEqual(
+            ["get_state", "set_session_name", "prompt", "get_state", "prompt"],
+            [c["type"] for c in self.commands()],
+        )
 
         # The worker service normally closes on shutdown; construct a new one using the same DB.
         await self.worker_service.close()
@@ -131,12 +157,16 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         third = await self.submit("third", operation_type="send_message", chat_id=chat_id)
         await CentralWorker(restarted)._schedule_startable_operations()
         done = await self.wait_status(third["operationId"], "completed")
-        old_pid, new_pid = (self.root / "launches").read_text().splitlines()
-        self.assertNotEqual(old_pid, new_pid)
+        _, _, new_pid = (self.root / "launches").read_text().splitlines()
+        self.assertNotEqual(second_pid, new_pid)
+        self.assert_processes_reaped()
         self.assertEqual(f"{new_pid}:first|second|third", done["finalReport"]["text"])
-        sessions = list((self.root / "pi-rpc" / "sessions").glob("*.jsonl"))
-        self.assertEqual(1, len(sessions))
-        sessions[0].unlink()
+        self.assertEqual([path], self.session_files())
+        self.assertEqual(
+            [["--mode", "rpc"]] + [["--mode", "rpc", "--session", str(path)]] * 2,
+            [json.loads(line) for line in (self.root / "launch-args").read_text().splitlines()],
+        )
+        path.unlink()
         fourth = await self.submit("fourth", operation_type="send_message", chat_id=chat_id)
         await CentralWorker(restarted)._schedule_startable_operations()
         failed = await self.wait_status(fourth["operationId"], "failed")
@@ -227,7 +257,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
                     if command["type"] == "set_thinking_level":
                         self.assertEqual(expected_thinking, command["level"])
                 offset += len(commands)
-        self.assertEqual(1, len((self.root / "launches").read_text().splitlines()))
+        self.assertEqual(4, len((self.root / "launches").read_text().splitlines()))
 
         await self.worker_service.close()
         restarted = self.service("worker")
@@ -337,7 +367,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         active = await self.submit("first", operation_type="send_message", chat_id=initial["chatId"])
         await self.worker._schedule_startable_operations()
         await self.wait_fixture("agent-ended")
-        path, = (self.root / "pi-rpc" / "sessions").glob("*.jsonl")
+        path, = self.session_files()
         path.unlink()
         (self.root / "finish-first").touch()
         await self.wait_status(active["operationId"], "completed")
@@ -404,7 +434,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("terminalEvidence", done["turnStatus"])
             if status == "failed":
                 self.assertIn("Synthetic command failure", done["lastError"])
-        self.assertFalse(list((self.root / "pi-rpc" / "sessions").glob("*.jsonl")))
+        self.assertEqual([], self.session_files())
         following = await self.submit("second", operation_type="send_message", chat_id=first["chatId"])
         await self.worker._schedule_startable_operations()
         done = await self.wait_status(following["operationId"], "completed")
@@ -457,6 +487,64 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(canceled["turnStatus"]["terminalEvidence"]["trusted"])
         self.assertFalse(canceled.get("finalReport"))
         self.assertEqual(["get_state", "prompt", "abort"], [c["type"] for c in self.commands()])
+        self.assert_processes_reaped()
+        path, = self.session_files()
+        self.assertEqual("cancel", path.read_text().splitlines()[-1])
+
+    async def test_explicit_timeout_outlasts_default_then_fails_once_without_replay(self) -> None:
+        # Shorten the old implicit limit; the real runner must still use the request's limit.
+        with patch("codex_control_plane_mcp.operation_service.DEFAULT_TOOL_START_TIMEOUT_SECONDS", 1):
+            started = await self.submit("timeout", timeout_seconds=3, client_request_id="pi-timeout")
+            operation = started["operationId"]
+            loop = asyncio.get_running_loop()
+            dispatched_at = loop.time()
+            await self.worker._schedule_startable_operations()
+            await self.wait_status(operation, "running", progress=True)
+            await asyncio.sleep(1.05)
+            self.assertEqual("running", (await self.status(operation))["status"])
+            failed = await self.wait_status(operation, "failed")
+            self.assertGreaterEqual(loop.time() - dispatched_at, 3)
+        self.assertEqual("Pi RPC timed out; the prompt was not retried.", failed["lastError"])
+        self.assertEqual(1, failed["attemptCount"])
+        self.assertFalse(failed.get("finalReport"))
+        self.assert_processes_reaped()
+        path, = self.session_files()
+        self.assertEqual("timeout", path.read_text().splitlines()[-1])
+        duplicate = await self.submit("timeout", timeout_seconds=3, client_request_id="pi-timeout")
+        self.assertEqual(operation, duplicate["operationId"])
+        self.assertEqual("failed", duplicate["status"])
+        await self.worker._schedule_startable_operations()
+        self.assertEqual(["get_state", "prompt"], [c["type"] for c in self.commands()])
+
+        following = await self.submit("manual continuation", operation_type="send_message", chat_id=started["chatId"])
+        await self.worker._schedule_startable_operations()
+        await self.wait_status(following["operationId"], "completed")
+        self.assertEqual([path], self.session_files())
+        self.assertEqual(["timeout", "manual continuation"], path.read_text().splitlines()[1:])
+
+    async def test_legacy_plane_session_is_reopened_in_place(self) -> None:
+        first = await self.submit("previously saved")
+        await self.worker._schedule_startable_operations()
+        await self.wait_status(first["operationId"], "completed")
+        await self.worker_service.close()
+
+        # Recreate the old operation metadata and state-directory layout.
+        operation = first["operationId"]
+        path, = self.session_files()
+        legacy = self.root / "pi-rpc" / "sessions" / f"{operation}.jsonl"
+        legacy.parent.mkdir(parents=True)
+        path.rename(legacy)
+        row = self.client.storage.get_operation(operation)
+        state = json.loads(row["result_json"])
+        state.pop("_piSessionFile")
+        self.client.storage.update_operation(operation, result_json=json.dumps(state))
+
+        following = await self.submit("legacy continuation", operation_type="send_message", chat_id=first["chatId"])
+        await CentralWorker(self.service("worker"))._schedule_startable_operations()
+        done = await self.wait_status(following["operationId"], "completed")
+        self.assertTrue(done["finalReport"]["text"].endswith(":previously saved|legacy continuation"))
+        self.assertEqual([], self.session_files())
+        self.assertEqual("legacy continuation", legacy.read_text().splitlines()[-1])
 
     async def test_no_replay_on_startup_protocol_or_provider_failure(self) -> None:
         missing = self.service("worker", binary=self.root / "nonexistent-pi")
@@ -541,7 +629,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         await self.worker._schedule_startable_operations()
         await self.wait_status(first["operationId"], "completed")
         await self.worker_service.close()
-        path, = (self.root / "pi-rpc" / "sessions").glob("*.jsonl")
+        path, = self.session_files()
         header, *entries = path.read_bytes().splitlines(keepends=True)
         foreign = json.dumps({**json.loads(header), "cwd": str(self.root)}).encode() + b"\n"
         for label, content, error in (

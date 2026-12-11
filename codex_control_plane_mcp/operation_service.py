@@ -2352,10 +2352,14 @@ class OperationServiceMixin:
     async def _run_pi_operation(self, operation: dict[str, Any], payload: dict[str, Any]) -> None:
         operation_id = str(operation["operation_id"])
         thread_id = str(operation["thread_id"])
+        session_id = thread_id.removeprefix("pi:")
         turn_id = f"pi:{operation_id}"
+        resume = operation["operation_type"] == "send_message"
         state: dict[str, Any] = {}
 
-        def accepted(disposition: str) -> None:
+        def accepted(disposition: str, session_file: Path) -> None:
+            if not resume:
+                state["_piSessionFile"] = str(session_file)
             state["promptAcceptedAt"] = _now_iso()
             state["promptDisposition"] = disposition
             self.storage.update_operation(
@@ -2382,11 +2386,17 @@ class OperationServiceMixin:
         try:
             self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
             cwd = self._validate_pi_cwd(operation["cwd"], bound=True)
+            saved_session_file = None
+            if resume:
+                origin = self.storage.get_operation(session_id) or {}
+                saved_session_file = _safe_json_dict(origin.get("result_json")).get("_piSessionFile")
             result = await self._pi_runner.run(
-                session_id=thread_id.removeprefix("pi:"),
+                session_id=session_id,
                 operation_id=operation_id,
                 cwd=Path(cwd),
-                resume=operation["operation_type"] == "send_message",
+                resume=resume,
+                saved_session_file=Path(saved_session_file) if saved_session_file else None,
+                title=operation.get("title"),
                 message=payload["message"],
                 timeout=_bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200),
                 on_accepted=accepted,
