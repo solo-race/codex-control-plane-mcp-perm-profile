@@ -346,7 +346,7 @@ and diagnostics return only safe metadata such as type, detail, size, extension,
 and hashes. Binary image content, raw URLs, and full local image paths are not
 stored in public status payloads.
 
-Steer an active turn:
+Steer an active Codex turn:
 
 ```text
 codex_submit_task(operation_type="steer_turn", thread_id=..., expected_turn_id=..., message=...)
@@ -558,6 +558,24 @@ MCP process and the worker. Without this setting, Pi is disabled. Calls without
    `runner="pi_rpc"` and `operation_type="send_message"`. The worker reopens
    the original saved history, or reuses the live process for unsaved native
    commands. If a follow-up cannot resume, it fails rather than starting a new chat.
+
+To steer a Pi turn that is still running after Pi accepted its prompt, pass
+the `threadId` and `turnId` from that operation:
+
+```text
+codex_submit_task(runner="pi_rpc", operation_type="steer_turn",
+                  thread_id=..., expected_turn_id=..., message=..., client_request_id=...)
+```
+
+This starts no new session or turn and uses no additional turn slot. Reuse
+the same `client_request_id` with the same target and message to retry the
+submission without resending the steer. The steer operation ends when its
+receipt is known or cannot be confirmed; keep polling the original operation
+for turn progress and completion. Pi's `queued` or `handled` receipt does not
+prove model delivery or adoption and does not promise to interrupt a tool.
+Plane does not retry a steer or fall back to a follow-up message. See the
+[API contract](docs/API_CONTRACT.md#pi-steering) for target constraints and
+receipt fields.
 
 On either `start_chat` or `send_message`, pass `provider` and `model_id`
 together to select a model available in Pi. You can also pass `thinking_level`,

@@ -265,7 +265,8 @@ tokens, raw payloads, or private paths outside the configured sandbox projects.
 - `start_chat`: create a Codex thread and start a turn.
 - `send_message`: resume an existing thread and start a new turn.
 - `execute_plan`: execute an approved Plan Mode workflow or existing chat plan.
-- `steer_turn`: send extra text to an active turn through app-server `turn/steer`.
+- `steer_turn`: send extra text to an active Codex or Pi turn without starting
+  a new turn.
 - `fork_thread`: fork an existing thread through app-server `thread/fork`.
 
 Optional `model` and `reasoning_effort` are stored in the durable request.
@@ -302,12 +303,13 @@ request.
 
 `steer_turn` requires `thread_id`, `expected_turn_id`, and `message`. It does
 not create a new turn and does not participate in prompt duplicate detection.
-After app-server accepts the steering input, the operation remains `running`
-and follows the target turn until the turn reaches a terminal state.
+It does not claim a turn slot. With the default `runner="codex_app_server"`,
+the operation uses app-server `turn/steer` and remains `running` after
+acceptance, following the target turn until it reaches a terminal state.
 
 For strict retry safety, pass `client_request_id`. Reusing the same
 `client_request_id` returns the same steering operation and does not send a
-second `turn/steer` request. Calls without `client_request_id` are treated as
+second steer request. Calls without `client_request_id` are treated as
 new steering commands.
 
 Status payloads for `steer_turn` include normal operation fields plus:
@@ -315,10 +317,47 @@ Status payloads for `steer_turn` include normal operation fields plus:
 - `steerState.accepted`
 - `steerState.targetThreadId`
 - `steerState.targetTurnId`
-- `steerState.clientUserMessageId`
+- `steerState.clientUserMessageId` (Codex; null for Pi)
 
-If the target turn is missing, MCP returns `CODEX_TURN_NOT_FOUND`. If the target
-turn is terminal or belongs to another thread, MCP returns `INVALID_ARGUMENT`.
+For Codex, if the target turn is missing, MCP returns `CODEX_TURN_NOT_FOUND`.
+If the target turn is terminal or belongs to another thread, MCP returns
+`INVALID_ARGUMENT`.
+
+### Pi steering
+
+Set `runner="pi_rpc"` and `operation_type="steer_turn"`. Use the exact
+`threadId` and `turnId` from a running Pi `start_chat` or `send_message`
+operation whose `runnerState.promptDisposition` is `started`. Send those as
+`thread_id` and `expected_turn_id`, respectively. If you include `chat_id`,
+`project_id`, or `cwd`, they must match the target binding. Omit `title` and
+selection fields: steering cannot change `provider`, `model_id`,
+`thinking_level`, `model`, or `reasoning_effort`. A missing, stale, or
+mismatched target is rejected at submission with `INVALID_ARGUMENT`. In
+central worker mode, the worker owning the active turn dispatches the steer
+without waiting for the turn to finish.
+
+Reusing a `client_request_id` with the same target and message returns the
+existing steer operation, even after the target turn ends. Reusing it for a
+different target or message is rejected. Poll the steer's `operationId` for
+the receipt. Its `steerState.outcome` is:
+
+| Outcome | Meaning |
+| --- | --- |
+| `pending` | No terminal receipt yet. This is not native Pi acceptance. |
+| `accepted` | Pi acknowledged the command as `queued` or `handled`. |
+| `not_sent` | The command was not dispatched, for example because the target ended before dispatch. |
+| `rejected` | Pi explicitly rejected the command. |
+| `unknown` | Plane could not confirm the outcome, for example after a missing or malformed receipt. |
+
+Only `accepted` completes the steer successfully, with
+`steerState.accepted=true` and `steerState.disposition` set to the native
+`queued` or `handled` value. The steer status does not track the original
+turn; poll that turn's original `operationId` for progress and completion.
+Neither disposition proves delivery to the model or that the model followed
+the instruction, and neither promises to interrupt a tool already running.
+Plane does not automatically resend and never converts a steer into `send_message`.
+
+### Forking
 
 `fork_thread` requires `source_thread_id`. `message` is optional only for this
 operation type. Without `message`, MCP completes the operation as soon as
@@ -695,8 +734,8 @@ Supported operation types:
   app-server `turn/start` as `outputSchema`.
 - `fork_thread`: `output_schema` is accepted only when the fork request also has
   an initial `message`.
-- `steer_turn`: `output_schema` is rejected because `turn/steer` does not start
-  a final-answer turn.
+- `steer_turn`: `output_schema` is rejected because steering does not start
+  a new turn.
 - `codex_start_plan_workflow`: planning turns do not accept `output_schema`.
   Use `codex_approve_plan(..., output_schema={...})` for execution output.
 

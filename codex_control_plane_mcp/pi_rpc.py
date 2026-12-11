@@ -4,13 +4,22 @@ import asyncio
 import json
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 
 class PiRpcError(Exception):
     pass
+
+
+_STEER_REQUEST_PREFIX = "plane-steer:"
+
+
+@dataclass(slots=True)
+class PiSteerReceipt:
+    status: str
+    error: str | None = None
 
 
 @dataclass(slots=True)
@@ -26,8 +35,10 @@ class _Session:
     process: asyncio.subprocess.Process | None = None
     operation_id: str | None = None
     accepted: bool = False
+    settled: bool = False
     cancel_requested: bool = False
     abort_pending: bool = False
+    pending_steers: dict[str, asyncio.Future[PiSteerReceipt]] = field(default_factory=dict)
 
     def send(self, command: str, request_id: str, **params: Any) -> None:
         assert self.process is not None and self.process.stdin is not None
@@ -44,6 +55,15 @@ class _Session:
                 record = json.loads(line)
             except ValueError as exc:
                 raise PiRpcError("Pi RPC sent invalid or oversized JSONL.") from exc
+            if isinstance(record, dict):
+                request_id = record.get("id")
+                if isinstance(request_id, str) and request_id.startswith(_STEER_REQUEST_PREFIX):
+                    receipt = self.pending_steers.pop(request_id, None)
+                    if receipt is not None and not receipt.done():
+                        receipt.set_result(_steer_receipt(record))
+                    continue
+                if record.get("type") == "response" and record.get("command") == "steer":
+                    continue  # An uncorrelated receipt proves nothing.
             if not isinstance(record, dict) or not isinstance(record.get("type"), str):
                 raise PiRpcError("Pi RPC sent an invalid record.")
             if record["type"] != "extension_ui_request":
@@ -107,6 +127,12 @@ class _Session:
         if self.accepted and not self.abort_pending:
             self.send("abort", f"{self.operation_id}:abort")
             self.abort_pending = True
+
+    def finish_steers(self, reason: str) -> None:
+        for receipt in self.pending_steers.values():
+            if not receipt.done():
+                receipt.set_result(PiSteerReceipt("unknown", reason))
+        self.pending_steers.clear()
 
     async def close(self) -> None:
         if self.process is None:
@@ -172,6 +198,17 @@ def _response_data(record: dict[str, Any], *, command: str, request_id: str) -> 
     return data if isinstance(data, dict) else {}
 
 
+def _steer_receipt(record: dict[str, Any]) -> PiSteerReceipt:
+    if record.get("type") == "response" and record.get("command") == "steer":
+        if record.get("success") is False:
+            detail = record.get("error")
+            return PiSteerReceipt("rejected", detail[:500] if isinstance(detail, str) and detail else "Pi rejected steer.")
+        data = record.get("data")
+        if record.get("success") is True and isinstance(data, dict) and data.get("disposition") in ("queued", "handled"):
+            return PiSteerReceipt(data["disposition"])
+    return PiSteerReceipt("unknown", "Pi sent an unrecognized steer receipt; the command was not retried.")
+
+
 class PiRpcRunner:
     def __init__(self, executable: Path, state_dir: Path, *, capacity: int) -> None:
         self.executable = executable.absolute()
@@ -214,7 +251,7 @@ class PiRpcRunner:
                 evicted = self._sessions.pop(idle_id)
             session = self._sessions[session_id] = _Session()
         session.operation_id = operation_id
-        session.accepted = session.cancel_requested = session.abort_pending = False
+        session.accepted = session.settled = session.cancel_requested = session.abort_pending = False
         keep = False
         try:
             if evicted is not None:
@@ -246,11 +283,36 @@ class PiRpcRunner:
                 keep = result.status != "interrupted" and not (persisted or path.is_file())
             return result
         finally:
+            session.finish_steers("Pi turn closed before a steer receipt; the command was not retried.")
             if not keep:
                 del self._sessions[session_id]
                 await session.close()
             else:
                 session.operation_id = None
+
+    async def steer(
+        self, *, session_id: str, target_operation_id: str, operation_id: str, message: str, timeout: int,
+    ) -> PiSteerReceipt:
+        session = self._sessions.get(session_id)
+        if (
+            session is None or session.operation_id != target_operation_id or not session.accepted
+            or session.settled or session.cancel_requested
+            or session.process is None or session.process.returncode is not None
+        ):
+            return PiSteerReceipt("not_sent", "The target Pi turn is no longer active in this worker.")
+        request_id = f"{_STEER_REQUEST_PREFIX}{operation_id}"
+        receipt = asyncio.get_running_loop().create_future()
+        session.pending_steers[request_id] = receipt
+        try:
+            session.send("steer", request_id, message=message)
+            async with asyncio.timeout(timeout):
+                return await receipt
+        except TimeoutError:
+            return PiSteerReceipt("unknown", "Pi did not acknowledge steer before the timeout; the command was not retried.")
+        except (OSError, RuntimeError):
+            return PiSteerReceipt("unknown", "Pi steer could not be confirmed on the RPC connection; the command was not retried.")
+        finally:
+            session.pending_steers.pop(request_id, None)
 
     def interrupt(self, operation_id: str) -> bool:
         for session in self._sessions.values():
@@ -347,7 +409,8 @@ class PiRpcRunner:
                 case "agent_settled":
                     if not isinstance(record.get("aborted"), bool):
                         raise PiRpcError("Pi RPC sent invalid terminal run state.")
-                    settled = True
+                    settled = session.settled = True
+                    session.finish_steers("Pi turn ended before a steer receipt; the command was not retried.")
                     aborted = record["aborted"]
         if aborted:
             return PiTurnResult("interrupted", text, settled=True)

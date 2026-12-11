@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from codex_control_plane_mcp.catalog import project_id_for_path
+from codex_control_plane_mcp.server import StdioMcpServer
 from codex_control_plane_mcp.tools import ToolService
 from codex_control_plane_mcp.worker import CentralWorker
 
@@ -57,6 +58,17 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
 
     async def status(self, operation_id: str) -> dict:
         return await self.client.call("codex_get_operation_status", {"operation_id": operation_id})
+
+    async def submit_steer(self, target: dict, message: str, **args: object) -> dict:
+        return await self.submit(message, **{
+            "operation_type": "steer_turn", "thread_id": target["threadId"],
+            "expected_turn_id": target["turnId"], **args,
+        })
+
+    async def start_steer_target(self, **args: object) -> dict:
+        target = await self.submit("steer target", **args)
+        await self.worker._schedule_startable_operations()
+        return await self.wait_status(target["operationId"], "running", progress=True)
 
     async def wait_status(self, operation_id: str, status: str, *, progress: bool = False) -> dict:
         async with asyncio.timeout(4):
@@ -490,6 +502,232 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assert_processes_reaped()
         path, = self.session_files()
         self.assertEqual("cancel", path.read_text().splitlines()[-1])
+
+    async def test_steer_runs_in_owning_worker_without_slot_and_matches_out_of_order_receipts(self) -> None:
+        self.worker_service.config.max_active_turns_global = 1
+        other_worker = CentralWorker(self.service("worker"))
+        target = await self.start_steer_target()
+        operation = target["operationId"]
+        self.assertTrue(target["slotState"]["claimed"])
+        first = await self.submit_steer(target, "queue first", client_request_id="pi-steer-first")
+        first_id = first["operationId"]
+        self.assertEqual("queued", first["status"])
+        self.assertEqual("pending", first["steerState"]["outcome"])
+        await other_worker._schedule_startable_operations()
+        self.assertEqual("queued", (await self.status(first_id))["status"])
+        self.assertNotIn(first_id, other_worker.service._operation_tasks)
+
+        await self.worker._schedule_startable_operations()
+        try:
+            await self.wait_fixture("first-steer-received")
+            pending = await self.status(first_id)
+            self.assertEqual("pending", pending["steerState"]["outcome"])
+            self.assertFalse(pending["steerState"]["accepted"])
+            self.assertFalse(pending["slotState"]["claimed"])
+            self.assertTrue(pending["slotState"]["controlOperation"])
+            self.assertEqual(self.worker.worker_id, pending["queueState"]["workerId"])
+            self.assertEqual([], self.worker_service.storage.list_resource_locks(operation_id=first_id))
+            replay = await self.submit_steer(target, "queue first", client_request_id="pi-steer-first")
+            self.assertEqual(first_id, replay["operationId"])
+            self.assertTrue(replay["idempotent"])
+            changed = await self.submit_steer(target, "different text", client_request_id="pi-steer-first")
+            self.assertEqual("INVALID_ARGUMENT", changed["error"]["code"])
+
+            second = await self.submit_steer(target, "handle second")
+            await self.worker._schedule_startable_operations()
+            for steer_id, disposition in ((first_id, "queued"), (second["operationId"], "handled")):
+                done = await self.wait_status(steer_id, "completed")
+                self.assertEqual("pi_rpc", done["runner"])
+                self.assertEqual(1, done["attemptCount"])
+                self.assertEqual({
+                    "accepted": True, "outcome": "accepted", "disposition": disposition,
+                    "targetThreadId": target["threadId"], "targetTurnId": target["turnId"],
+                    "clientUserMessageId": None,
+                }, done["steerState"])
+                self.assertFalse(done.get("turnStatus"))
+                self.assertEqual("none", done["nextRecommendedAction"])
+            self.assertEqual("running", (await self.status(operation))["status"])
+        finally:
+            (self.root / "finish-steered").touch()
+        done = await self.wait_status(operation, "completed")
+        self.assertEqual(target["turnId"], done["turnId"])
+        self.assertEqual(target["threadId"], done["threadId"])
+        self.assertTrue(done["turnStatus"]["terminalEvidence"]["trusted"])
+        pid, = (self.root / "launches").read_text().splitlines()
+        self.assertEqual(f"{pid}:steer target", done["finalReport"]["text"])
+        self.assert_processes_reaped()
+
+        replay = await self.submit_steer(target, "queue first", client_request_id="pi-steer-first")
+        self.assertEqual(first_id, replay["operationId"])
+        self.assertEqual("queued", replay["steerState"]["disposition"])
+        await self.worker._schedule_startable_operations()
+        commands = self.commands()
+        self.assertEqual(["get_state", "prompt", "steer", "steer"], [command["type"] for command in commands])
+        self.assertEqual(["queue first", "handle second"], [command["message"] for command in commands[2:]])
+        self.assertEqual(len(commands), len({command["id"] for command in commands}))
+
+    async def test_worker_startup_does_not_treat_queued_steer_as_a_running_turn(self) -> None:
+        target = await self.start_steer_target()
+        pending = await self.submit_steer(target, "settle before receipt")
+        steer_id = pending["operationId"]
+        other_worker = CentralWorker(self.service("worker"))
+        await other_worker._schedule_startable_operations()
+        self.assertEqual("queued", (await self.status(steer_id))["status"])
+
+        await self.worker._schedule_startable_operations()
+        await self.wait_status(target["operationId"], "completed")
+        receipt = await self.wait_status(steer_id, "failed")
+        self.assertEqual("unknown", receipt["steerState"]["outcome"])
+        self.assertEqual(["get_state", "prompt", "steer"], [command["type"] for command in self.commands()])
+
+    async def test_registered_steer_route_is_not_starved_by_slot_blocked_prompts(self) -> None:
+        self.worker_service.config.max_active_turns_global = 1
+        target = await self.start_steer_target()
+        for index in range(50):
+            backlog = await self.submit(f"queued prompt {index}", dedup_policy="idempotency_only")
+            self.assertEqual("queued", backlog["status"])
+
+        with (
+            patch("codex_control_plane_mcp.server.ToolService", return_value=self.client),
+            patch("codex_control_plane_mcp.server.configure_logging"),
+        ):
+            server = StdioMcpServer()
+        tools = (await server._handle_request("tools/list", {}))["tools"]
+        tool = next(tool for tool in tools if tool["name"] == "codex_submit_task")
+        fields = tool["inputSchema"]["properties"]
+        self.assertIn("pi_rpc", fields["runner"]["enum"])
+        self.assertIn("steer_turn", fields["operation_type"]["enum"])
+        for field in ("thread_id", "expected_turn_id", "message", "client_request_id"):
+            self.assertIn(field, fields)
+        submitted = await server._handle_request("tools/call", {
+            "name": "codex_submit_task",
+            "arguments": {
+                "runner": "pi_rpc", "operation_type": "steer_turn", "message": "reject steer",
+                "thread_id": target["threadId"], "expected_turn_id": target["turnId"],
+                "client_request_id": "registered-steer",
+            },
+        })
+        self.assertFalse(submitted["isError"])
+        await self.worker._schedule_startable_operations()
+        receipt = await self.wait_status(submitted["structuredContent"]["operationId"], "failed")
+        self.assertEqual("rejected", receipt["steerState"]["outcome"])
+        self.assertEqual("running", (await self.status(target["operationId"]))["status"])
+        self.assertEqual(["get_state", "prompt", "steer"], [command["type"] for command in self.commands()])
+
+    async def test_steer_rejects_old_turn_wrong_binding_selection_and_ended_turn(self) -> None:
+        other = self.root / "Another"
+        other.mkdir()
+        other_project = project_id_for_path(str(other))
+        self.registry.write_text(json.dumps([
+            {"project_id": self.project_id, "root_path": str(self.project)},
+            {"project_id": other_project, "root_path": str(other)},
+        ]))
+        seed = await self.submit("seed")
+        premature = await self.submit_steer(
+            {"threadId": seed["threadId"], "turnId": f"pi:{seed['operationId']}"}, "must not send",
+        )
+        self.assertEqual("INVALID_ARGUMENT", premature["error"]["code"])
+        await self.worker._schedule_startable_operations()
+        old = await self.wait_status(seed["operationId"], "completed")
+        target = await self.start_steer_target(operation_type="send_message", chat_id=old["threadId"])
+        self.assertEqual(old["threadId"], target["threadId"])
+        self.assertNotEqual(old["turnId"], target["turnId"])
+        for invalid in (
+            {"expected_turn_id": old["turnId"]}, {"thread_id": "pi:other-session"},
+            {"project_id": other_project}, {"cwd": str(other)}, {"chat_id": "pi:other-session"},
+            {"provider": "fixture", "model_id": "chosen"}, {"thinking_level": "high"},
+        ):
+            with self.subTest(invalid=invalid):
+                rejected = await self.submit_steer(target, "must not send", **invalid)
+                self.assertEqual("INVALID_ARGUMENT", rejected["error"]["code"])
+
+        settling = await self.submit_steer(target, "settle before receipt")
+        await self.worker._schedule_startable_operations()
+        await self.wait_status(target["operationId"], "completed")
+        receipt = await self.wait_status(settling["operationId"], "failed")
+        self.assertEqual("unknown", receipt["steerState"]["outcome"])
+        self.assertFalse(receipt["steerState"]["accepted"])
+        self.assertIn("ended before a steer receipt", receipt["lastError"])
+        ended = await self.submit_steer(target, "must not send")
+        self.assertEqual("INVALID_ARGUMENT", ended["error"]["code"])
+        await self.worker._schedule_startable_operations()
+        self.assertEqual(["settle before receipt"], [c["message"] for c in self.commands() if c["type"] == "steer"])
+
+    async def test_steer_worker_revalidates_ended_target_before_sending(self) -> None:
+        started = await self.submit("first")
+        await self.worker._schedule_startable_operations()
+        await self.wait_fixture("agent-ended")
+        target = await self.wait_status(started["operationId"], "running")
+        submitted = await self.submit_steer(target, "must not send")
+        self.assertEqual("queued", submitted["status"])
+        (self.root / "finish-first").touch()
+        await self.wait_status(target["operationId"], "completed")
+
+        await self.worker._schedule_startable_operations()
+        receipt = await self.wait_status(submitted["operationId"], "failed")
+        self.assertEqual("not_sent", receipt["steerState"]["outcome"])
+        self.assertFalse(receipt["steerState"]["accepted"])
+        self.assertEqual(["get_state", "prompt"], [command["type"] for command in self.commands()])
+
+    async def test_steer_errors_timeout_and_late_receipt_do_not_break_abort(self) -> None:
+        target = await self.start_steer_target()
+        operation = target["operationId"]
+        for message, outcome, detail in (
+            ("reject steer", "rejected", "Synthetic steer rejection"),
+            ("malformed steer", "unknown", "unrecognized steer receipt"),
+        ):
+            with self.subTest(message=message):
+                steer = await self.submit_steer(target, message)
+                await self.worker._schedule_startable_operations()
+                failed = await self.wait_status(steer["operationId"], "failed")
+                self.assertEqual(outcome, failed["steerState"]["outcome"])
+                self.assertFalse(failed["steerState"]["accepted"])
+                self.assertIn(detail, failed["lastError"])
+                self.assertEqual("running", (await self.status(operation))["status"])
+
+        args = {"timeout_seconds": 2, "client_request_id": "pi-steer-timeout"}
+        pending = await self.submit_steer(target, "hold for abort", **args)
+        pending_id = pending["operationId"]
+        await self.worker._schedule_startable_operations()
+        await self.wait_fixture("first-steer-received")
+        abort = await self.client.call("codex_interrupt_turn", {"operation_id": operation})
+        interrupt = asyncio.create_task(self.worker._process_worker_commands())
+        try:
+            await self.wait_fixture("abort-received")
+            self.assertEqual("starting_turn", (await self.status(pending_id))["status"])
+            failed = await self.wait_status(pending_id, "failed")
+            self.assertEqual("unknown", failed["steerState"]["outcome"])
+            self.assertFalse(failed["steerState"]["accepted"])
+            self.assertIn("before the timeout", failed["lastError"])
+            (self.root / "release-late-steer").touch()
+            await self.wait_fixture("abort-acknowledged")
+            self.assertEqual("running", (await self.status(operation))["status"])
+            self.assertFalse(interrupt.done())
+
+            late = await self.submit_steer(target, "must not send during abort")
+            await self.worker._schedule_startable_operations()
+            receipt = await self.wait_status(late["operationId"], "failed")
+            self.assertEqual("not_sent", receipt["steerState"]["outcome"])
+        finally:
+            (self.root / "release-late-steer").touch()
+            (self.root / "finish-abort").touch()
+            await interrupt
+        canceled = await self.wait_status(operation, "interrupted")
+        self.assertTrue(canceled["turnStatus"]["terminalEvidence"]["trusted"])
+        self.assertEqual("completed", (await self.client.call(
+            "codex_get_worker_command_status", {"command_id": abort["commandId"]},
+        ))["status"])
+        replay = await self.submit_steer(target, "hold for abort", **args)
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual(pending_id, replay["operationId"])
+        self.assertEqual("unknown", replay["steerState"]["outcome"])
+        self.assertEqual(1, replay["attemptCount"])
+        await self.worker._schedule_startable_operations()
+        self.assertEqual(
+            ["get_state", "prompt", "steer", "steer", "steer", "abort"],
+            [command["type"] for command in self.commands()],
+        )
+        self.assert_processes_reaped()
 
     async def test_explicit_timeout_outlasts_default_then_fails_once_without_replay(self) -> None:
         # Shorten the old implicit limit; the real runner must still use the request's limit.

@@ -609,11 +609,11 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["operation_type"],
             "properties": {
                 "operation_type": {"type": "string", "enum": ["start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"]},
-                "runner": {"type": "string", "enum": ["codex_app_server", "pi_rpc"], "default": "codex_app_server", "description": "pi_rpc is opt-in, uses native Pi tools in the task's working directory, and supports start_chat and send_message."},
+                "runner": {"type": "string", "enum": ["codex_app_server", "pi_rpc"], "default": "codex_app_server", "description": "pi_rpc is opt-in, uses native Pi tools in the task's working directory, and supports start_chat, send_message and steer_turn."},
                 "client_request_id": {
                     "type": ["string", "null"],
                     "default": None,
-                    "description": "Stable retry idempotency key. If omitted, MCP creates a new operation and relies on prompt deduplication to prevent active duplicate turns.",
+                    "description": "Stable retry idempotency key. If omitted, MCP creates a new operation; prompt deduplication applies only to operations that start a turn.",
                 },
                 "agent_id": {
                     "type": ["string", "null"],
@@ -665,7 +665,7 @@ TOOLS: list[dict[str, Any]] = [
                 "expected_turn_id": {
                     "type": ["string", "null"],
                     "default": None,
-                    "description": "Required for operation_type='steer_turn'. Active turn id precondition passed to Codex app-server.",
+                    "description": "Required for operation_type='steer_turn'. Exact active Codex or Pi turn ID.",
                 },
                 "workflow_id": {"type": ["string", "null"], "default": None},
                 "message": {
@@ -2503,6 +2503,19 @@ def _operation_row_to_tool(row: dict[str, Any]) -> dict[str, Any]:
             "targetTurnId": result_steer_state.get("targetTurnId") or row.get("turn_id") or request_payload.get("expected_turn_id"),
             "clientUserMessageId": client_user_message_id,
         }
+        if request_payload.get("runner") == "pi_rpc":
+            result["runner"] = "pi_rpc"
+            outcome = result_steer_state.get("outcome")
+            if outcome is None:
+                if row.get("status") in OPERATION_TERMINAL_STATUSES:
+                    outcome = "unknown" if row.get("attempt_count") else "not_sent"
+                else:
+                    outcome = "pending"
+            result["steerState"].update(
+                accepted=result_steer_state.get("accepted") is True,
+                outcome=outcome,
+                disposition=result_steer_state.get("disposition"),
+            )
     if row.get("operation_type") == "fork_thread":
         result_fork_state = result_payload.get("forkState") if isinstance(result_payload.get("forkState"), dict) else {}
         result["forkState"] = {
@@ -2559,6 +2572,8 @@ def _operation_next_action(payload: dict[str, Any]) -> str:
     if status == "running":
         return "poll_operation_status" if payload.get("runner") == "pi_rpc" else "poll_turn_status"
     if status == "completed":
+        if payload.get("operationType") == "steer_turn" and payload.get("runner") == "pi_rpc":
+            return "none"
         if payload.get("operationType") == "fork_thread" and not payload.get("turnId"):
             return "read_forked_thread"
         return "read_final_report"

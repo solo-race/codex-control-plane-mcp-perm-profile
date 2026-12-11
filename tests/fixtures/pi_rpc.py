@@ -65,6 +65,8 @@ def interaction(method):
 if (root / "startup-approval").is_file():
     interaction("select")
 bound_path = path
+pending_steer = None
+steer_target_text = None
 for line in sys.stdin:
     request = json.loads(line)
     with (root / "commands").open("a") as log:
@@ -153,15 +155,59 @@ for line in sys.stdin:
                 text = "x" * 200_000 + "fixture end"
             if text is None:
                 text = f"{os.getpid()}:" + "|".join(history)
+            if message == "steer target":
+                steer_target_text = text
+                emit("tool_execution_start", toolName="read")
+                continue
             assistant(text, stopReason="stop")
             emit("agent_end")
             if message == "first":
                 (root / "agent-ended").touch()
                 wait_for("finish-first")
             emit("agent_settled", aborted=False)
+        case "steer":
+            assert steer_target_text is not None
+            match request["message"]:
+                case "queue first":
+                    pending_steer = request
+                    respond({**request, "id": request["id"] + "-unrelated"}, disposition="handled")
+                    (root / "first-steer-received").touch()
+                case "handle second":
+                    assert pending_steer is not None
+                    respond(request, disposition="handled")
+                    respond(pending_steer, disposition="queued")
+                    pending_steer = None
+                    wait_for("finish-steered")
+                    emit("tool_execution_end", toolName="read", isError=False)
+                    assistant(steer_target_text, stopReason="stop")
+                    emit("agent_end")
+                    emit("agent_settled", aborted=False)
+                    steer_target_text = None
+                case "reject steer":
+                    reject(request, "Synthetic steer rejection")
+                case "malformed steer":
+                    respond(request, disposition="invalid")
+                case "hold for abort":
+                    pending_steer = request
+                    (root / "first-steer-received").touch()
+                case "settle before receipt":
+                    emit("tool_execution_end", toolName="read", isError=False)
+                    assistant(steer_target_text, stopReason="stop")
+                    emit("agent_end")
+                    emit("agent_settled", aborted=False)
+                    respond(request, disposition="queued")
+                    steer_target_text = None
+                case _:
+                    raise AssertionError(request)
         case "abort":
+            if pending_steer is not None:
+                (root / "abort-received").touch()
+                wait_for("release-late-steer")
+                respond(pending_steer, disposition="queued")
+                pending_steer = None
             respond(request)
             (root / "abort-received").touch()
+            (root / "abort-acknowledged").touch()
             wait_for("finish-abort")
             emit("agent_end")
             emit("agent_settled", aborted=True)
