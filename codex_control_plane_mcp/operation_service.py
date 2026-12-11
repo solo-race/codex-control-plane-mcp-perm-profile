@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from . import tools as _tools
+from .config import _canonical_platform_path, clean_windows_path
 
 globals().update(_tools.__dict__)
 
@@ -1414,7 +1415,7 @@ class OperationServiceMixin:
             raise invalid_argument("provider, model_id and thinking_level are only supported by pi_rpc.")
         cwd_receipt = {}
         if is_pi and operation_type == "start_chat" and (submitted_cwd := _optional_string(args.get("cwd"))):
-            # Success confirms the caller's cwd matched the registered project.
+            # Success confirms the caller's cwd was accepted for the task.
             # A digest lets clients verify this without unredacting local paths.
             cwd_receipt["acceptedCwdSha256"] = hashlib.sha256(submitted_cwd.encode("utf-8")).hexdigest()
         model = _optional_string(args.get("model"))
@@ -1441,7 +1442,7 @@ class OperationServiceMixin:
         if explicit_client_request_id:
             existing = self.storage.get_operation_by_client_request_id(explicit_client_request_id)
             if existing is not None:
-                _require_same_operation_submission(existing, runner, operation_type, args)
+                self._require_same_operation_submission(existing, runner, operation_type, args)
                 self._ensure_operation_scheduling(
                     existing,
                     agent_id=agent_id,
@@ -1752,9 +1753,8 @@ class OperationServiceMixin:
             if not created:
                 if prompt_submission_id:
                     self.storage.update_prompt_submission(prompt_submission_id, status="failed", updated_at=_now_iso())
-                _require_same_operation_submission(
-                    operation, runner, operation_type,
-                    {**args, "project_id": project_id} if is_pi and operation_type == "start_chat" else args,
+                self._require_same_operation_submission(
+                    operation, runner, operation_type, args,
                     resolved_pi_cwd=project_path if is_pi else None,
                 )
             self.storage._sqlite_retry(
@@ -1811,36 +1811,46 @@ class OperationServiceMixin:
         if thinking_level is not None and thinking_level not in PI_THINKING_LEVELS:
             raise invalid_argument("Unsupported Pi thinking_level.", allowed_levels=list(PI_THINKING_LEVELS))
 
-    def _registered_pi_project_path(self, project_id: str, *, bound_cwd: str | None = None) -> str:
-        project = self.catalog.get_registered_project(project_id)
-        if project is None:
-            raise project_not_found(project_id)
-        path = project.path
-        if not Path(path).is_dir():
-            raise invalid_argument("The registered Pi project is not a directory.", project_path=path)
-        if bound_cwd is not None and bound_cwd != path:
-            raise invalid_argument("The registered Pi project cwd no longer matches the session binding.")
-        return path
+    def _validate_pi_cwd(self, cwd: str | None, *, bound: bool = False) -> str:
+        path = Path(clean_windows_path(cwd))
+        if not path.is_absolute():
+            raise invalid_argument("Pi requires an existing absolute cwd.")
+        try:
+            resolved = path.resolve(strict=True)
+            is_directory = resolved.is_dir()
+        except (OSError, RuntimeError, ValueError):
+            is_directory = False
+        if not is_directory:
+            raise invalid_argument("Pi requires an existing absolute cwd.")
+        canonical = _canonical_platform_path(resolved)
+        if not is_allowed_path(canonical, self.config.allowed_roots):
+            raise invalid_argument("Pi cwd is outside the allowlist.", cwd=canonical)
+        if bound and canonical != cwd:
+            raise invalid_argument("Pi cwd no longer matches the session binding.")
+        return canonical
 
     def _resolve_pi_submission(
         self, operation_type: str, operation_id: str, chat_id: str | None, project_id: str | None, cwd: Any,
     ) -> tuple[str, str, str]:
+        requested_cwd = _optional_string(cwd)
         if operation_type == "start_chat":
             if chat_id is not None:
                 raise invalid_argument("pi_rpc start_chat creates a new session; omit chat_id.")
             chat_id = f"pi:{operation_id}"
-            if project_id:
-                project_path = self._registered_pi_project_path(project_id)
+            if requested_cwd is not None:
+                project_path = self._validate_pi_cwd(requested_cwd)
+                registered_ids = [project.project_id for project in self.catalog.registered_projects_at(project_path)]
+                project_ids = registered_ids or [project_id_for_path(project_path)]
+                if project_id is not None and project_id not in project_ids:
+                    raise invalid_argument("Pi cwd does not match project_id.", project_id=project_id)
+                project_id = project_id or project_ids[0]
             else:
-                requested_cwd = _optional_string(cwd)
-                if not requested_cwd or not Path(requested_cwd).is_absolute() or not Path(requested_cwd).is_dir():
-                    raise invalid_argument("Pi start_chat without project_id requires an existing absolute cwd.")
-                matches = self.catalog.registered_projects_at(requested_cwd)
-                if not matches:
-                    raise project_not_found(requested_cwd)
-                if len(matches) > 1:
-                    raise invalid_argument("Multiple registered Pi projects match cwd; supply project_id.")
-                project_id, project_path = matches[0].project_id, matches[0].path
+                if project_id is None:
+                    raise invalid_argument("Pi start_chat requires an absolute cwd or a registered project_id.")
+                project = self.catalog.get_registered_project(project_id)
+                if project is None:
+                    raise project_not_found(project_id)
+                project_path = self._validate_pi_cwd(project.path)
         else:
             if not chat_id:
                 raise invalid_argument("codex_submit_task send_message requires chat_id")
@@ -1859,10 +1869,39 @@ class OperationServiceMixin:
             if project_id and project_id != origin["project_id"]:
                 raise invalid_argument("The Pi session belongs to a different project.", chat_id=chat_id)
             project_id = origin["project_id"]
-            project_path = self._registered_pi_project_path(project_id, bound_cwd=str(origin["cwd"] or ""))
-        if cwd and path_key(cwd) != path_key(project_path):
-            raise invalid_argument("Pi cwd must match the session project path.", project_path=project_path)
+            project_path = self._validate_pi_cwd(origin["cwd"], bound=True)
+            if requested_cwd is not None and self._validate_pi_cwd(requested_cwd) != project_path:
+                raise invalid_argument("Pi cwd must match the session binding.", project_path=project_path)
         return chat_id, project_id, project_path
+
+    def _require_same_operation_submission(
+        self, operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any],
+        *, resolved_pi_cwd: str | None = None,
+    ) -> None:
+        request = _operation_request_from_row(operation)
+        if request.get("runner", "codex_app_server") != runner:
+            raise invalid_argument("This client_request_id already belongs to a different runner.")
+        if runner != "pi_rpc":
+            return
+        chat_id = _optional_string(args.get("chat_id"))
+        project_id = _optional_string(args.get("project_id"))
+        requested_cwd = _optional_string(args.get("cwd"))
+        if operation_type == "start_chat":
+            same_target = chat_id is None and (project_id is not None or requested_cwd is not None)
+        else:
+            same_target = chat_id == operation["thread_id"]
+        bound_cwd = self._validate_pi_cwd(operation["cwd"], bound=True)
+        if resolved_pi_cwd is None and requested_cwd is not None:
+            resolved_pi_cwd = self._validate_pi_cwd(requested_cwd)
+        if (
+            operation["operation_type"] != operation_type
+            or not same_target
+            or project_id not in (None, operation["project_id"])
+            or resolved_pi_cwd not in (None, bound_cwd)
+        ):
+            raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
+        if any(args.get(key) != request.get(key) for key in PI_SELECTION_FIELDS):
+            raise invalid_argument("This client request ID belongs to a different Pi selection.")
 
     def codex_get_operation_status(self, args: dict[str, Any]) -> dict[str, Any]:
         operation_id = _required_string(args, "operation_id")
@@ -2342,7 +2381,7 @@ class OperationServiceMixin:
 
         try:
             self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
-            cwd = self._registered_pi_project_path(operation["project_id"], bound_cwd=operation["cwd"])
+            cwd = self._validate_pi_cwd(operation["cwd"], bound=True)
             result = await self._pi_runner.run(
                 session_id=thread_id.removeprefix("pi:"),
                 operation_id=operation_id,
@@ -3171,35 +3210,6 @@ def _resource_keys_value(value: Any) -> list[str]:
     if len(keys) > 50:
         raise invalid_argument("Too many resource_keys.", maxItems=50, actualItems=len(keys))
     return keys
-
-
-def _require_same_operation_submission(
-    operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any], *, resolved_pi_cwd: str | None = None,
-) -> None:
-    request = _operation_request_from_row(operation)
-    if request.get("runner", "codex_app_server") != runner:
-        raise invalid_argument("This client_request_id already belongs to a different runner.")
-    if runner != "pi_rpc":
-        return
-    chat_id = _optional_string(args.get("chat_id"))
-    project_id = _optional_string(args.get("project_id"))
-    requested_cwd = _optional_string(args.get("cwd"))
-    if operation_type == "start_chat":
-        same_target = chat_id is None and (
-            project_id == operation["project_id"] if project_id is not None
-            else bool(requested_cwd and Path(requested_cwd).is_absolute())
-        )
-    else:
-        same_target = chat_id == operation["thread_id"] and project_id in (None, operation["project_id"])
-    if (
-        operation["operation_type"] != operation_type
-        or not same_target
-        or (resolved_pi_cwd is not None and resolved_pi_cwd != operation["cwd"])
-        or (requested_cwd and path_key(requested_cwd) != path_key(operation["cwd"]))
-    ):
-        raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
-    if any(args.get(key) != request.get(key) for key in PI_SELECTION_FIELDS):
-        raise invalid_argument("This client request ID belongs to a different Pi selection.")
 
 
 def _thread_mode_value(value: Any, *, operation_type: str) -> str:

@@ -404,7 +404,7 @@ class ProjectChatCatalog:
         return True
 
     def get_registered_project(self, project_id: str) -> Project | None:
-        # Native execution needs the current registry, not a cached/discovered project.
+        # Legacy Pi calls with only project_id resolve against the current registry.
         return next((project for project in self._projects_from_registry() if project.project_id == project_id), None)
 
     def registered_projects_at(self, cwd: str) -> list[Project]:

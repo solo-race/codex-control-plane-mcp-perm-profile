@@ -544,11 +544,12 @@ MCP process and the worker. Without this setting, Pi is disabled. Calls without
 `runner` still use Codex.
 
 1. Call `codex_submit_task` with `runner="pi_rpc"`, `operation_type="start_chat"`,
-   and the prompt text as `message`. Supply the registered absolute directory as
-   `cwd`: it must match exactly one allowlisted project in the registry.
-   An explicit registered `project_id` remains supported, including to choose
-   between registrations for the same directory. If both fields are supplied,
-   they must identify the same directory.
+   and the prompt text as `message`. Supply an absolute `cwd` that resolves to
+   an existing directory under an allowed root. No `projects.json` entry is
+   required or created. Pi reuses a registered project ID for that directory
+   if one exists; otherwise it derives the ID from the path. A registered
+   `project_id` alone still works. If both fields are supplied, they must
+   identify the same directory.
 2. Poll `codex_get_operation_status(operation_id=...)` for progress and the
    terminal result. A prompt receipt means Pi accepted the turn, not that the
    answer is ready. A native command can instead finish as `handled` without a
@@ -577,10 +578,11 @@ When observed, status includes `runnerState.prePromptSelection` with any of
 `provider`, `modelId`, and `thinkingLevel` that Pi reported before dispatch.
 This is session state, not proof that a model ran or produced a response.
 
-Pi runs in the canonical directory of the registered project. The worker
-rechecks the registration before dispatch, and only resumes a saved Pi session
-with a matching working directory. Use a private state directory for the
-saved sessions under `pi-rpc/`. Pi inherits the worker's native environment,
+Pi binds the chat to the canonical directory at submission. The worker
+revalidates that directory before dispatch, and follow-ups use the same
+directory. Pi only resumes a saved session with a matching working directory.
+Use a private state directory for the saved sessions under `pi-rpc/`. Pi
+inherits the worker's native environment,
 settings, project trust, tools, extensions, context, approvals, model and retry
 configuration; the Control Plane does not modify the native configuration or
 copy credentials. A session from the earlier text-only setup is not moved to the

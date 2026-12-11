@@ -603,13 +603,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_submit_task",
-        "description": "Durably queue a task and return immediately with operationId. Defaults to Codex. For new work, pass project_id from codex_list_projects.projectId; project name or project path are accepted as aliases and MCP stores the canonical projectId. Use codex_get_operation_status to poll threadId, turnId, messages, pending interactions, and completion.",
+        "description": "Durably queue a task and return immediately with operationId. Defaults to Codex. For new Codex work, pass project_id from codex_list_projects.projectId; project name or project path are accepted as aliases and MCP stores the canonical projectId. For new Pi work, pass an absolute cwd under an allowed root. Use codex_get_operation_status to poll threadId, turnId, messages, pending interactions, and completion.",
         "inputSchema": {
             "type": "object",
             "required": ["operation_type"],
             "properties": {
                 "operation_type": {"type": "string", "enum": ["start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"]},
-                "runner": {"type": "string", "enum": ["codex_app_server", "pi_rpc"], "default": "codex_app_server", "description": "pi_rpc is opt-in, uses native Pi tools in a registered project, and supports start_chat and send_message."},
+                "runner": {"type": "string", "enum": ["codex_app_server", "pi_rpc"], "default": "codex_app_server", "description": "pi_rpc is opt-in, uses native Pi tools in the task's working directory, and supports start_chat and send_message."},
                 "client_request_id": {
                     "type": ["string", "null"],
                     "default": None,
@@ -649,7 +649,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_id": {
                     "type": ["string", "null"],
                     "default": None,
-                    "description": "Project reference. Codex accepts the listed ID, name, or path. For Pi start_chat, pass a registered project ID or omit it and supply the unique registered absolute cwd.",
+                    "description": "Project reference. Codex accepts the listed ID, name, or path. For Pi start_chat, prefer cwd; a registered project ID is still accepted and must match cwd if both are supplied.",
                 },
                 "chat_id": {"type": ["string", "null"], "default": None},
                 "thread_id": {
@@ -706,7 +706,7 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "title": {"type": ["string", "null"], "default": None},
-                "cwd": {"type": ["string", "null"], "default": None},
+                "cwd": {"type": ["string", "null"], "default": None, "description": "For Pi start_chat, an absolute path to an existing directory under an allowed root; no registration is required. Pi send_message inherits the original directory."},
                 "model": {
                     "type": ["string", "null"],
                     "minLength": 1,

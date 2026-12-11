@@ -155,7 +155,7 @@ def _has_bound_session_file(path: Path, cwd: Path) -> bool:
         or not isinstance(header.get("id"), str)
         or header.get("cwd") != str(cwd)
     ):
-        raise PiRpcError("The persisted Pi session is not bound to the registered project cwd.")
+        raise PiRpcError("The persisted Pi session is not bound to the task cwd.")
     return True
 
 

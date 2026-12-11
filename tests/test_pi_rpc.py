@@ -82,6 +82,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("queued", first["status"])
         self.assertEqual("pi_rpc", first["runner"])
         self.assertFalse((self.root / "launches").exists())
+        self.registry.unlink()
         duplicate = await self.submit("first", client_request_id="pi-first")
         self.assertEqual(operation, duplicate["operationId"])
         self.assertTrue(duplicate["idempotent"])
@@ -169,29 +170,30 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("INVALID_ARGUMENT", no_cwd["error"]["code"])
         self.assertFalse((self.root / "launches").exists())
 
-    async def test_start_chat_does_not_guess_unregistered_or_ambiguous_cwd(self) -> None:
-        child = self.project / "child"
-        child.mkdir()
-        for cwd, code in (
-            (None, "INVALID_ARGUMENT"),
-            ("Project", "INVALID_ARGUMENT"),
-            (str(child), "CODEX_PROJECT_NOT_FOUND"),
-            (str(self.root), "CODEX_PROJECT_NOT_FOUND"),
-        ):
-            with self.subTest(cwd=cwd):
-                result = await self.submit("read README.md", project_id=None, cwd=cwd)
-                self.assertEqual(code, result["error"]["code"])
+    async def test_start_chat_rejects_invalid_or_outside_cwd(self) -> None:
+        file = self.root / "file"
+        file.touch()
+        with TemporaryDirectory() as outside:
+            escape = self.root / "escape"
+            escape.symlink_to(outside, target_is_directory=True)
+            for cwd in (None, "Project", str(self.root / "missing"), str(file), outside, str(escape)):
+                with self.subTest(cwd=cwd):
+                    result = await self.submit("must not dispatch", project_id=None, cwd=cwd)
+                    self.assertEqual("INVALID_ARGUMENT", result["error"]["code"])
+                    if cwd in (outside, str(escape)):
+                        self.assertIn("outside the allowlist", result["error"]["message"])
+        self.assertEqual([], self.client.storage.list_operations())
 
+    async def test_start_chat_reuses_a_registered_id_or_an_explicit_alias(self) -> None:
         entries = json.loads(self.registry.read_text())
         self.registry.write_text(json.dumps([*entries, {
             "project_id": "second-project-key", "root_path": str(self.project),
         }]))
-        ambiguous = await self.submit("read README.md", project_id=None, cwd=str(self.project))
-        self.assertEqual("INVALID_ARGUMENT", ambiguous["error"]["code"])
-        self.assertIn("Multiple registered Pi projects", ambiguous["error"]["message"])
+        automatic = await self.submit("read README.md", project_id=None, cwd=str(self.project))
+        self.assertEqual(self.project_id, automatic["projectId"])
 
-        override = await self.submit("read README.md", cwd=str(self.project))
-        self.assertEqual(self.project_id, override["projectId"])
+        override = await self.submit("read the source", project_id="second-project-key", cwd=str(self.project))
+        self.assertEqual("second-project-key", override["projectId"])
         self.assertEqual("queued", override["status"])
         self.assertFalse((self.root / "launches").exists())
 
@@ -293,10 +295,10 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("different Pi selection", changed["error"]["message"])
         self.assertFalse((self.root / "launches").exists())
 
-    async def test_native_repository_work_and_same_session_followup(self) -> None:
+    async def test_unregistered_cwd_runs_and_resumes_without_duplicate_submission(self) -> None:
         alias = self.root / "alias"
         alias.symlink_to(self.project, target_is_directory=True)
-        self.register(alias)
+        self.registry.unlink()
         target = self.project / "sample.py"
         target.write_text("VALUE = 1\n")
         (self.project / "test_sample.py").write_text(
@@ -304,17 +306,27 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
             "class SampleTest(unittest.TestCase):\n"
             "    def test_value(self):\n        self.assertEqual(VALUE, 2)\n"
         )
-        submitted = await self.submit("edit and test", cwd=str(alias))
+        submitted = await self.submit("edit and test", project_id=None, cwd=str(alias), client_request_id="pi-native")
+        self.assertEqual(self.project_id, submitted["projectId"])
+        stored = self.client.storage.get_operation(submitted["operationId"])
+        self.assertEqual(str(self.project.resolve()), stored["cwd"])
+        retry = await self.submit("edit and test", project_id=None, cwd=str(self.project), client_request_id="pi-native")
+        self.assertEqual(submitted["operationId"], retry["operationId"])
+        self.assertTrue(retry["idempotent"])
+        self.assertEqual(1, len(self.client.storage.list_operations()))
         await self.worker._schedule_startable_operations()
         done = await self.wait_status(submitted["operationId"], "completed")
         self.assertEqual("read VALUE = 1; changed VALUE = 2; focused test passed", done["finalReport"]["text"])
         self.assertEqual("VALUE = 2\n", target.read_text())
-        following = await self.submit("verify edit", operation_type="send_message", chat_id=submitted["chatId"])
-        await self.worker._schedule_startable_operations()
+        await self.worker_service.close()
+        following = await self.submit("verify edit", operation_type="send_message", chat_id=submitted["chatId"], project_id=None)
+        await CentralWorker(self.service("worker"))._schedule_startable_operations()
         done = await self.wait_status(following["operationId"], "completed")
         self.assertEqual(submitted["chatId"], done["chatId"])
         self.assertEqual("VALUE = 2", done["finalReport"]["text"])
-        self.assertEqual(1, len((self.root / "launches").read_text().splitlines()))
+        self.assertEqual(2, len((self.root / "launches").read_text().splitlines()))
+        self.assertEqual(["edit and test", "verify edit"], [c["message"] for c in self.commands() if c["type"] == "prompt"])
+        self.assertFalse(self.registry.exists())
         self.assertFalse(any(c["type"] == "extension_ui_response" for c in self.commands()))
 
     async def test_disappearing_session_file_is_not_treated_as_never_saved(self) -> None:
@@ -490,38 +502,39 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("terminalEvidence", failed["turnStatus"])
         self.assertEqual(["get_state"], [c["type"] for c in self.commands()])
 
-    async def test_registry_revalidated_before_launch_and_followup(self) -> None:
+    async def test_bound_cwd_revalidated_before_launch_and_followup(self) -> None:
         self.registry.unlink()
         result = await self.submit("unregistered")
         self.assertEqual("CODEX_PROJECT_NOT_FOUND", result["error"]["code"])
-        self.register(self.project)
-        queued = await self.submit("original binding", client_request_id="pi-bound")
+        queued = await self.submit("original binding", project_id=None, cwd=str(self.project))
         another = self.root / "Another"
         another.mkdir()
-        self.register(another)
-        retry = await self.submit("original binding", client_request_id="pi-bound")
-        self.assertEqual(queued["operationId"], retry["operationId"])
-        self.assertTrue(retry["idempotent"])
-        wrong_target = await self.submit("wrong binding", client_request_id="pi-bound", cwd=str(another))
-        self.assertEqual("INVALID_ARGUMENT", wrong_target["error"]["code"])
+        self.project.rmdir()
+        self.project.symlink_to(another, target_is_directory=True)
         await self.worker._schedule_startable_operations()
         failed = await self.wait_status(queued["operationId"], "failed")
         self.assertIn("cwd no longer matches the session binding", failed["lastError"])
         self.assertFalse((self.root / "launches").exists())
 
-        self.register(self.project)
-        first = await self.submit("first turn")
+        self.project.unlink()
+        self.project.mkdir()
+        first = await self.submit("first turn", project_id=None, cwd=str(self.project))
         await self.worker._schedule_startable_operations()
         await self.wait_status(first["operationId"], "completed")
         followup = {"operation_type": "send_message", "chat_id": first["chatId"], "client_request_id": "pi-followup"}
+        wrong_target = await self.submit("wrong workdir", cwd=str(another), **followup)
+        self.assertEqual("INVALID_ARGUMENT", wrong_target["error"]["code"])
         accepted = await self.submit("follow-up", **followup)
-        self.register(another)
-        retry = await self.submit("follow-up", **followup)
-        self.assertEqual(accepted["operationId"], retry["operationId"])
-        self.assertTrue(retry["idempotent"])
-        result = await self.submit("wrong workdir", operation_type="send_message", chat_id=first["chatId"])
-        self.assertEqual("INVALID_ARGUMENT", result["error"]["code"])
-        self.assertIn("cwd no longer matches the session binding", result["error"]["message"])
+        self.project.rmdir()
+        self.project.symlink_to(another, target_is_directory=True)
+        for args in (followup, {**followup, "client_request_id": "new-request"}):
+            result = await self.submit("follow-up", **args)
+            self.assertEqual("INVALID_ARGUMENT", result["error"]["code"])
+            self.assertIn("cwd no longer matches the session binding", result["error"]["message"])
+        await self.worker._schedule_startable_operations()
+        failed = await self.wait_status(accepted["operationId"], "failed")
+        self.assertIn("cwd no longer matches the session binding", failed["lastError"])
+        self.assertEqual(["first turn"], [c["message"] for c in self.commands() if c["type"] == "prompt"])
 
     async def test_unbound_or_malformed_session_header_rejected_before_relaunch(self) -> None:
         first = await self.submit("save a session")
@@ -532,7 +545,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         header, *entries = path.read_bytes().splitlines(keepends=True)
         foreign = json.dumps({**json.loads(header), "cwd": str(self.root)}).encode() + b"\n"
         for label, content, error in (
-            ("foreign cwd", foreign + b"".join(entries), "not bound to the registered project cwd"),
+            ("foreign cwd", foreign + b"".join(entries), "not bound to the task cwd"),
             ("truncated header", header.rstrip()[:-1], "could not validate"),
         ):
             with self.subTest(label=label):
