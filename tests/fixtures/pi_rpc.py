@@ -67,6 +67,9 @@ if (root / "startup-approval").is_file():
 bound_path = path
 pending_steer = None
 steer_target_text = None
+question_prompt = None
+question_id = None
+question_abort = None
 for line in sys.stdin:
     request = json.loads(line)
     with (root / "commands").open("a") as log:
@@ -101,6 +104,24 @@ for line in sys.stdin:
             respond(request)
         case "prompt":
             message = request["message"]
+            if message in {"questions", "cancel question", "expire question", "deadline question"}:
+                question_prompt = request
+                question_id = "selection" if message == "questions" else "input"
+                if message == "questions":
+                    emit("extension_ui_request", id=question_id, method="select", title="Pick one", options=["A", "B"])
+                else:
+                    respond(request, disposition="started")
+                    fields = {"timeout": 400} if message == "expire question" else {}
+                    emit("extension_ui_request", id=question_id, method="input", title="Enter text", **fields)
+                    if message == "expire question":
+                        time.sleep(0.45)
+                        (root / "native-question-expired").touch()
+                        wait_for("finish-expired-question")
+                        assistant("native timeout", stopReason="stop")
+                        emit("agent_end")
+                        emit("agent_settled", aborted=False)
+                        question_id = None
+                continue
             if message in {"handled", "handled error", "handled rebind"}:
                 emit("extension_ui_request", id="info", method="setStatus", statusText="Native status")
                 if message == "handled error":
@@ -204,6 +225,10 @@ for line in sys.stdin:
                 case _:
                     raise AssertionError(request)
         case "abort":
+            if question_id is not None:
+                question_abort = request
+                (root / "abort-received").touch()
+                continue  # Like an extension whose dialog does not observe the abort signal.
             if pending_steer is not None:
                 (root / "abort-received").touch()
                 wait_for("release-late-steer")
@@ -215,6 +240,32 @@ for line in sys.stdin:
             wait_for("finish-abort")
             emit("agent_end")
             emit("agent_settled", aborted=True)
+        case "extension_ui_response":
+            assert request["id"] == question_id
+            if question_abort is not None:
+                assert request == {"type": "extension_ui_response", "id": question_id, "cancelled": True}
+                respond(question_abort)
+                emit("agent_end")
+                emit("agent_settled", aborted=True)
+                question_id = None
+            elif question_prompt["message"] == "questions":
+                if question_id == "selection":
+                    assert request == {"type": "extension_ui_response", "id": question_id, "value": "B"}
+                    respond(question_prompt, disposition="started")
+                    question_id = "confirmation"
+                    emit("extension_ui_request", id=question_id, method="confirm", title="Confirm", message="Proceed?")
+                elif question_id == "confirmation":
+                    assert request == {"type": "extension_ui_response", "id": question_id, "confirmed": False}
+                    question_id = "input"
+                    emit("extension_ui_request", id=question_id, method="input", title="Enter text", placeholder="Example")
+                else:
+                    assert request == {"type": "extension_ui_response", "id": question_id, "value": "你好"}
+                    assistant(f"{os.getpid()}:answered in original prompt", stopReason="stop")
+                    emit("agent_end")
+                    emit("agent_settled", aborted=False)
+                    question_id = None
+            else:
+                raise AssertionError(request)
         case _:
             raise AssertionError(request)
 

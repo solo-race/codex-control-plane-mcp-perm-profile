@@ -326,8 +326,9 @@ If the target turn is terminal or belongs to another thread, MCP returns
 ### Pi steering
 
 Set `runner="pi_rpc"` and `operation_type="steer_turn"`. Use the exact
-`threadId` and `turnId` from a running Pi `start_chat` or `send_message`
-operation whose `runnerState.promptDisposition` is `started`. Send those as
+`threadId` and `turnId` from a Pi `start_chat` or `send_message` operation
+whose status is `running` or `waiting_for_user_input` and whose
+`runnerState.promptDisposition` is `started`. Send those as
 `thread_id` and `expected_turn_id`, respectively. If you include `chat_id`,
 `project_id`, or `cwd`, they must match the target binding. Omit `title` and
 selection fields: steering cannot change `provider`, `model_id`,
@@ -356,6 +357,28 @@ turn; poll that turn's original `operationId` for progress and completion.
 Neither disposition proves delivery to the model or that the model followed
 the instruction, and neither promises to interrupt a tool already running.
 Plane does not automatically resend and never converts a steer into `send_message`.
+
+### Pi questions
+
+Pi extension `select`, `confirm`, and `input` requests during a prompt set
+the original operation to `waiting_for_user_input`. Call
+`codex_list_pending_interactions` with that `operation_id`. Each Pi request
+has `kind="user_input"`, `answerSchema.type="question_answers"`, and one
+question. Display the question and any options to the user, then call
+`codex_answer_pending_interaction` with its `interaction_id` and
+`answers: {"<question id>": ["<user answer>"]}`. Select requires an exact
+listed option; confirm requires `Yes` or `No`; input accepts one text value.
+Pi questions do not support raw replies or editor dialogs.
+
+The answer goes to the original Pi process and turn. Keep polling the
+original operation; do not submit a follow-up to deliver the answer. Cancel
+the turn with `codex_interrupt_turn` and its `operation_id`. Closed requests
+cannot be answered. A configured turn deadline still applies while waiting;
+if Pi supplies no question timeout, `expiresAt` is `null`.
+
+Clients that handle `kind="user_input"` and `question_answers` can use the
+existing tools and answer shape. Clients that allowlist only Codex request
+methods must also recognize `pi/extensionUI/requestUserInput` as user input.
 
 ### Forking
 

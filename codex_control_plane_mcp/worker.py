@@ -118,7 +118,9 @@ class CentralWorker:
         return int(worker_active_turns_snapshot(self.service.storage).get("activeTurnCount") or 0)
 
     async def _process_worker_commands(self) -> None:
-        for command in self.service.storage.list_worker_commands(status="queued", limit=10):
+        for command in self.service.storage.list_worker_commands_for_execution(
+            worker_id=self.worker_id, now=_now_iso(), limit=10,
+        ):
             command_id = str(command.get("command_id") or "")
             command_type = str(command.get("command_type") or "")
             request = _json_dict(command.get("request_json"))
@@ -343,7 +345,7 @@ class CentralWorker:
               LEFT JOIN tracked_turns AS turns ON turns.turn_id = ops.turn_id
              WHERE ops.status IN ({','.join('?' for _ in starting)})
                 OR turns.status IN ({','.join('?' for _ in turn_active)})
-                OR (ops.status = 'running' AND ops.turn_id LIKE 'pi:%')
+                OR (ops.status IN ('running', 'waiting_for_user_input') AND ops.turn_id LIKE 'pi:%')
                 OR sched.queue_status = 'scheduled'
              ORDER BY ops.updated_at DESC
             """,

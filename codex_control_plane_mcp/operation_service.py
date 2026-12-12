@@ -1839,7 +1839,7 @@ class OperationServiceMixin:
         target = self._pi_steer_target(turn_id)
         if (
             not target
-            or target["status"] != "running"
+            or target["status"] not in {"running", "waiting_for_user_input"}
             or target["operation_type"] not in {"start_chat", "send_message"}
             or target["thread_id"] != thread_id
             or target["turn_id"] != turn_id
@@ -1862,7 +1862,7 @@ class OperationServiceMixin:
         # with a not-sent receipt instead of leaving it queued.
         return not (
             target
-            and target["status"] == "running"
+            and target["status"] in {"running", "waiting_for_user_input"}
             and target.get("lease_owner") not in (None, self._worker_owner)
             and (target.get("lease_expires_at") or "") > _now_iso()
         )
@@ -2447,6 +2447,17 @@ class OperationServiceMixin:
                 "steerState": {"accepted": outcome == "accepted", "outcome": outcome, "disposition": disposition},
             }, "completed" if outcome == "accepted" else "failed", error=error)
 
+    def _refresh_pi_input_status(self, operation_id: str, turn_id: str) -> None:
+        operation = self.storage.get_operation(operation_id)
+        if (
+            operation["status"] == "waiting_for_user_input"
+            and not self.storage.list_pending_interactions(turn_id=turn_id, status="pending", limit=1)
+        ):
+            status = "running" if _safe_json_dict(operation.get("result_json")).get("promptAcceptedAt") else "starting_turn"
+            now = _now_iso()
+            self.storage.update_operation(operation_id, status=status, phase=status, updated_at=now)
+            self.storage.update_prompt_submission_by_operation(operation_id, status=status, updated_at=now)
+
     async def _run_pi_operation(self, operation: dict[str, Any], payload: dict[str, Any]) -> None:
         operation_id = str(operation["operation_id"])
         thread_id = str(operation["thread_id"])
@@ -2460,12 +2471,17 @@ class OperationServiceMixin:
                 state["_piSessionFile"] = str(session_file)
             state["promptAcceptedAt"] = _now_iso()
             state["promptDisposition"] = disposition
+            status = (
+                "waiting_for_user_input"
+                if self.storage.list_pending_interactions(turn_id=turn_id, status="pending", limit=1)
+                else "running"
+            )
             self.storage.update_operation(
-                operation_id, status="running", phase="running", turn_id=turn_id,
+                operation_id, status=status, phase=status, turn_id=turn_id,
                 result_json=json.dumps(state), updated_at=state["promptAcceptedAt"],
             )
             self.storage.update_prompt_submission_by_operation(
-                operation_id, status="running", turn_id=turn_id, updated_at=state["promptAcceptedAt"],
+                operation_id, status=status, turn_id=turn_id, updated_at=state["promptAcceptedAt"],
             )
             self.storage.update_operation_scheduling(
                 operation_id, queue_status="running", queued_reason=None, updated_at=state["promptAcceptedAt"],
@@ -2480,6 +2496,40 @@ class OperationServiceMixin:
 
         def selected(selection: dict[str, str]) -> None:
             state["prePromptSelection"] = selection
+
+        def question_opened(question: PiQuestion) -> None:
+            field = {
+                "id": question.interaction_id, "header": question.title,
+                "question": question.message or question.title, "type": question.method,
+            }
+            if question.method == "select":
+                field["options"] = question.options
+            elif question.method == "confirm":
+                field["options"] = ["Yes", "No"]
+            elif question.placeholder is not None:
+                field["placeholder"] = question.placeholder
+            now = datetime.now(timezone.utc)
+            record_pending_interaction(
+                self.storage, interaction_id=question.interaction_id, request_id=question.request_id,
+                method=PI_USER_INPUT_METHOD, params={"threadId": thread_id, "turnId": turn_id, "questions": [field]},
+                created_at=now,
+                expires_at=now + timedelta(milliseconds=question.timeout_ms) if question.timeout_ms else None,
+            )
+            self.storage.update_operation(
+                operation_id, status="waiting_for_user_input", phase="waiting_for_user_input",
+                turn_id=turn_id, updated_at=now.isoformat(),
+            )
+            self.storage.update_prompt_submission_by_operation(
+                operation_id, status="waiting_for_user_input", turn_id=turn_id, updated_at=now.isoformat(),
+            )
+
+        def question_closed(interaction_id: str, status: str) -> None:
+            row = self.storage.get_pending_interaction(interaction_id)
+            if row is not None and row["status"] == "pending":
+                self.storage.update_pending_interaction(
+                    interaction_id, status=status, resolved_at=_now_iso(), event_type=status,
+                )
+            self._refresh_pi_input_status(operation_id, turn_id)
 
         try:
             self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
@@ -2503,6 +2553,8 @@ class OperationServiceMixin:
                 model_id=payload.get("model_id"),
                 thinking_level=payload.get("thinking_level"),
                 on_selection=selected,
+                on_question=question_opened,
+                on_question_closed=question_closed,
             )
             if result.settled:
                 state["settledAt"] = _now_iso()
@@ -2759,11 +2811,17 @@ class OperationServiceMixin:
             response["tokenUsage"] = turn_status.get("tokenUsage")
             response["modelReroutes"] = turn_status.get("modelReroutes") or []
             response["warnings"] = turn_status.get("warnings") or []
-        pending_interactions = [] if is_pi else self._pending_interactions_for_context(
-            thread_id=thread_id, turn_id=turn_id, status="pending", limit=20,
-        )
-        if not pending_interactions:
-            pending_interactions = (turn_status or {}).get("pendingInteractions") or []
+        if is_pi:
+            pending_interactions = [
+                _pending_interaction_summary(row)
+                for row in self.storage.list_pending_interactions(turn_id=turn_id, status="pending", limit=20)
+            ] if turn_id and not is_pi_steer else []
+            if turn_status is not None:
+                turn_status["pendingInteractions"] = pending_interactions
+        else:
+            pending_interactions = self._pending_interactions_for_context(
+                thread_id=thread_id, turn_id=turn_id, status="pending", limit=20,
+            ) or (turn_status or {}).get("pendingInteractions") or []
         response["pendingInteractions"] = pending_interactions
         final_report = self._operation_final_report(
             latest,
@@ -2783,7 +2841,7 @@ class OperationServiceMixin:
             str(response.get("operationType") or "") == "steer_turn"
             and str(response.get("status") or "") in OPERATION_STARTABLE_STATUSES
         )
-        if pending_interactions and pending_can_drive_operation and str(response.get("status") or "") not in OPERATION_TERMINAL_STATUSES:
+        if not is_pi and pending_interactions and pending_can_drive_operation and str(response.get("status") or "") not in OPERATION_TERMINAL_STATUSES:
             waiting_status = "waiting_for_user_input" if any(item.get("kind") == "user_input" for item in pending_interactions) else "waiting_for_approval"
             response["status"] = waiting_status
             response["phase"] = waiting_status

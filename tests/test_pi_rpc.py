@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from codex_control_plane_mcp.catalog import project_id_for_path
+from codex_control_plane_mcp.pending_interactions import PendingInteractionManager
 from codex_control_plane_mcp.server import StdioMcpServer
 from codex_control_plane_mcp.tools import ToolService
 from codex_control_plane_mcp.worker import CentralWorker
@@ -519,6 +520,129 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         path, = self.session_files()
         self.assertEqual("cancel", path.read_text().splitlines()[-1])
 
+    async def pending_questions(self, operation: str, **filters: object) -> list[dict]:
+        result = await self.client.call("codex_list_pending_interactions", {"operation_id": operation, **filters})
+        self.assertTrue(result["ok"], result)
+        return result["interactions"]
+
+    async def wait_question(self, operation: str, *, after: str | None = None) -> dict:
+        async with asyncio.timeout(4):
+            while True:
+                for item in await self.pending_questions(operation):
+                    if item["interactionId"] != after:
+                        return item
+                await asyncio.sleep(0.01)
+
+    async def queue_answer(self, item: dict, answers: dict) -> str:
+        result = await self.client.call("codex_answer_pending_interaction", {
+            "interaction_id": item["interactionId"], "answers": answers,
+        })
+        self.assertTrue(result["ok"], result)
+        return result["commandId"]
+
+    async def command_status(self, command: str) -> dict:
+        return await self.client.call("codex_get_worker_command_status", {"command_id": command})
+
+    async def test_structured_questions_answer_original_pi_turn_on_owning_worker(self) -> None:
+        other_worker = CentralWorker(self.service("worker"))
+        started = await self.submit("questions")
+        operation = started["operationId"]
+        with movable_loop_clock() as advance:
+            await self.worker._schedule_startable_operations()
+            waiting = await self.wait_status(operation, "waiting_for_user_input")
+            self.assertIsNone(waiting["runnerState"]["promptAcceptedAt"])
+            self.assertEqual("waiting_for_user_input", waiting["turnStatus"]["status"])
+            self.assertEqual("answer_pending_interaction", waiting["nextRecommendedAction"])
+            self.assertEqual(0, PendingInteractionManager(self.client.storage).pending_count())
+            advance(301)
+        previous = None
+        for method, expected_fields, value in (
+            ("select", {"header": "Pick one", "options": ["A", "B"]}, "B"),
+            ("confirm", {"question": "Proceed?", "options": ["Yes", "No"]}, ["No"]),
+            ("input", {"placeholder": "Example"}, "你好"),
+        ):
+            item = await self.wait_question(operation, after=previous)
+            previous = item["interactionId"]
+            self.assertEqual("user_input", item["kind"])
+            self.assertEqual("question_answers", item["answerSchema"]["type"])
+            self.assertEqual(waiting["turnId"], item["turnId"])
+            self.assertEqual(waiting["threadId"], item["threadId"])
+            question, = item["questions"]
+            self.assertEqual(method, question["type"])
+            for name, expected in expected_fields.items():
+                self.assertEqual(expected, question[name])
+            self.assertIsNone(item["expiresAt"])
+            self.assertEqual("waiting_for_user_input", (await self.status(operation))["status"])
+            if method == "select":
+                for wrong in ({"not-this-question": "B"}, {question["id"]: "not-an-option"}):
+                    command = await self.queue_answer(item, wrong)
+                    await self.worker._process_worker_commands()
+                    self.assertEqual("failed", (await self.command_status(command))["status"])
+                self.assertEqual(["get_state", "prompt"], [c["type"] for c in self.commands()])
+            command = await self.queue_answer(item, {question["id"]: value})
+            await other_worker._process_worker_commands()
+            self.assertEqual("queued", (await self.command_status(command))["status"])
+            await self.worker._process_worker_commands()
+            self.assertEqual("completed", (await self.command_status(command))["status"])
+        done = await self.wait_status(operation, "completed")
+        self.assertEqual(waiting["turnId"], done["turnId"])
+        self.assertEqual(waiting["threadId"], done["threadId"])
+        pid, = (self.root / "launches").read_text().splitlines()
+        self.assertEqual(f"{pid}:answered in original prompt", done["finalReport"]["text"])
+        self.assertEqual([], await self.pending_questions(operation))
+        self.assertEqual(3, len(await self.pending_questions(operation, status="answered")))
+        self.assertEqual(["selection", "confirmation", "input"], [
+            cmd["id"] for cmd in self.commands() if cmd["type"] == "extension_ui_response"
+        ])
+
+    async def test_cancel_pending_pi_question_rejects_late_answer_without_replay(self) -> None:
+        started = await self.submit("cancel question")
+        operation = started["operationId"]
+        await self.worker._schedule_startable_operations()
+        item = await self.wait_question(operation)
+        interrupt = await self.client.call("codex_interrupt_turn", {"operation_id": operation})
+        answer = await self.queue_answer(item, {item["questions"][0]["id"]: "late"})
+        other_worker = CentralWorker(self.service("worker"))
+        await other_worker._process_worker_commands()
+        self.assertEqual("queued", (await self.command_status(interrupt["commandId"]))["status"])
+        await self.worker._process_worker_commands()
+        await self.wait_status(operation, "interrupted")
+        self.assertEqual("completed", (await self.command_status(interrupt["commandId"]))["status"])
+        self.assertEqual("failed", (await self.command_status(answer))["status"])
+        self.assertEqual([], await self.pending_questions(operation))
+        self.assertEqual([{"type": "extension_ui_response", "id": "input", "cancelled": True}], [
+            cmd for cmd in self.commands() if cmd["type"] == "extension_ui_response"
+        ])
+
+    async def test_native_question_expiry_clears_pending_and_rejects_late_reply(self) -> None:
+        started = await self.submit("expire question")
+        operation = started["operationId"]
+        await self.worker._schedule_startable_operations()
+        item = await self.wait_question(operation)
+        self.assertIsNotNone(item["expiresAt"])
+        await self.wait_fixture("native-question-expired")
+        await self.wait_status(operation, "running")
+        self.assertEqual([], await self.pending_questions(operation))
+        self.assertEqual(item["interactionId"], (await self.pending_questions(operation, status="expired"))[0]["interactionId"])
+        answer = await self.queue_answer(item, {item["questions"][0]["id"]: "late"})
+        await self.worker._process_worker_commands()
+        self.assertEqual("failed", (await self.command_status(answer))["status"])
+        (self.root / "finish-expired-question").touch()
+        await self.wait_status(operation, "completed")
+        self.assertEqual(["get_state", "prompt"], [cmd["type"] for cmd in self.commands()])
+
+    async def test_explicit_turn_deadline_clears_pending_pi_question(self) -> None:
+        with movable_loop_clock() as advance:
+            started = await self.submit("deadline question", timeout_seconds=20)
+            operation = started["operationId"]
+            await self.worker._schedule_startable_operations()
+            await self.wait_question(operation)
+            advance(21)
+            failed = await self.wait_status(operation, "failed")
+        self.assertIn("timed out", failed["lastError"])
+        self.assertEqual([], await self.pending_questions(operation))
+        self.assertEqual(["get_state", "prompt"], [cmd["type"] for cmd in self.commands()])
+
     async def test_steer_runs_in_owning_worker_without_slot_and_matches_out_of_order_receipts(self) -> None:
         self.worker_service.config.max_active_turns_global = 1
         other_worker = CentralWorker(self.service("worker"))
@@ -957,7 +1081,7 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
 
         for message, detail, settled in (
             ("invalid", "invalid or oversized JSONL", False),
-            ("approval", "interaction blocked (confirm)", False),
+            ("approval", "invalid confirm request", False),
             ("unknown interaction", "interaction blocked (unsupported request)", False),
             ("provider error", "Synthetic provider failure", True),
         ):

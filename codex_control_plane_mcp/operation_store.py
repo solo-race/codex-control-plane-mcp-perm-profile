@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from . import storage as _storage
+from .statuses import PI_USER_INPUT_METHOD
 
 globals().update(_storage.__dict__)
 
@@ -326,7 +327,7 @@ class OperationStoreMixin:
                 AND NOT EXISTS (
                     SELECT 1 FROM codex_operations AS target
                     WHERE target.operation_id = substr(op.request_json ->> 'expected_turn_id', 4)
-                      AND target.status = 'running'
+                      AND target.status IN ('running', 'waiting_for_user_input')
                       AND target.lease_expires_at > ?
                       AND target.lease_owner <> ?
                 )
@@ -344,7 +345,7 @@ class OperationStoreMixin:
     def fail_expired_pi_operations(self, *, now: str) -> None:
         # An attempted prompt is never replayed, regardless of whether its receipt was stored.
         eligible = """
-            status IN ('queued', 'starting_turn', 'running')
+            status IN ('queued', 'starting_turn', 'running', 'waiting_for_user_input')
             AND attempt_count > 0
             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
             AND request_json ->> 'runner' = 'pi_rpc'
@@ -368,6 +369,14 @@ class OperationStoreMixin:
         self.connection.executemany(
             "UPDATE codex_prompt_submissions SET status = 'failed', updated_at = ? WHERE operation_id = ?",
             [(now, row["operation_id"]) for row in rows],
+        )
+        self.connection.executemany(
+            """
+            UPDATE pending_interactions
+            SET status = 'failed', resolved_at = ?, last_error = 'The Pi worker lease expired.'
+            WHERE status = 'pending' AND method = ? AND turn_id = ?
+            """,
+            [(now, PI_USER_INPUT_METHOD, f"pi:{row['operation_id']}") for row in rows],
         )
         self.connection.commit()
 

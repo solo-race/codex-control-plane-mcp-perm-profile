@@ -63,8 +63,8 @@ from .hook_history import HOOK_HISTORY_PREFIX
 from .hook_installer import hook_status as installed_hook_status
 from .logging_utils import get_logger
 from .models import Chat, Project, TranscriptMessage, TranscriptSummary, TranscriptTurn
-from .pending_interactions import PendingInteractionManager, interaction_row_to_tool
-from .pi_rpc import PiRpcRunner
+from .pending_interactions import PI_USER_INPUT_METHOD, PendingInteractionManager, interaction_row_to_tool, record_pending_interaction
+from .pi_rpc import PiQuestion, PiRpcRunner
 from .plan_quality import classify_plan_artifact, classify_plan_text, plan_candidate_payload, plan_hash_for_text, plan_quality_payload
 from .prompt_dedup import DEFAULT_PROMPT_SIMILARITY_THRESHOLD, normalize_prompt, prompt_hash, prompt_similarity
 from .protocol import with_output_schema
@@ -774,7 +774,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_list_pending_interactions",
-        "description": "List pending Codex app-server approval/input/elicitation requests waiting for the orchestrator.",
+        "description": "List pending Codex approval/input/elicitation and Pi input requests waiting for the orchestrator.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -794,7 +794,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_answer_pending_interaction",
-        "description": "Answer a pending Codex app-server approval/input/elicitation request so the active turn can continue.",
+        "description": "Answer a pending Codex approval/input/elicitation or Pi input request so the active turn can continue.",
         "inputSchema": {
             "type": "object",
             "required": ["interaction_id"],
