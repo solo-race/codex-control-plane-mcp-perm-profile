@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .errors import invalid_argument, pending_interaction_not_found, pending_interaction_unavailable
-from .statuses import PENDING_INTERACTION_TERMINAL_STATUSES
+from .statuses import PENDING_INTERACTION_TERMINAL_STATUSES, PI_USER_INPUT_METHOD
 from .storage import McpStorage
 
 
@@ -18,6 +18,7 @@ PERMISSIONS_APPROVAL_METHOD = "item/permissions/requestApproval"
 TOOL_USER_INPUT_METHOD = "item/tool/requestUserInput"
 LEGACY_TOOL_USER_INPUT_METHOD = "tool/requestUserInput"
 MCP_ELICITATION_METHOD = "mcpServer/elicitation/request"
+USER_INPUT_METHODS = {TOOL_USER_INPUT_METHOD, LEGACY_TOOL_USER_INPUT_METHOD, PI_USER_INPUT_METHOD}
 
 SUPPORTED_INTERACTION_METHODS = {
     COMMAND_APPROVAL_METHOD,
@@ -35,6 +36,45 @@ SECRET_KEY_FRAGMENTS = ("secret", "password", "token", "api_key", "apikey", "aut
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def record_pending_interaction(
+    storage: McpStorage, *, interaction_id: str, request_id: Any, method: str,
+    params: dict[str, Any], created_at: datetime, expires_at: datetime | None,
+    process_generation: int | None = None,
+) -> dict[str, Any]:
+    row = {
+        "interaction_id": interaction_id,
+        "app_server_request_id": str(request_id),
+        "method": method,
+        "thread_id": _optional_str(params.get("threadId")),
+        "turn_id": _optional_str(params.get("turnId")),
+        "item_id": _optional_str(params.get("itemId")),
+        "status": "pending",
+        "params_json": json.dumps(params, ensure_ascii=False),
+        "response_json": None,
+        "created_at": created_at.isoformat(),
+        "expires_at": expires_at.isoformat() if expires_at is not None else "",
+        "resolved_at": None,
+        "process_generation": process_generation,
+        "auto_resolved": 0,
+        "recommended_action": recommended_action_for_status("pending"),
+        "risk_summary_json": json.dumps(risk_summary_for_method(method, params), ensure_ascii=False),
+        "answer_schema_json": json.dumps(answer_schema_for_method(method, params), ensure_ascii=False),
+        "response_redacted": 0,
+        "last_error": None,
+    }
+    storage.upsert_pending_interaction(row)
+    storage.record_pending_interaction_event(
+        interaction_id, event_type="created", status="pending",
+        details={
+            "method": method, "kind": interaction_kind(method),
+            "threadId": row["thread_id"], "turnId": row["turn_id"], "itemId": row["item_id"],
+            "expiresAt": row["expires_at"] or None,
+        },
+        created_at=row["created_at"],
+    )
+    return row
 
 
 def is_supported_interaction_method(method: str) -> bool:
@@ -70,44 +110,10 @@ class PendingInteractionManager:
         loop = asyncio.get_running_loop()
         interaction_id = "int_" + uuid.uuid4().hex
         created_at = datetime.now(timezone.utc)
-        expires_at = created_at + timedelta(seconds=max(1, int(timeout_seconds)))
-        risk_summary = risk_summary_for_method(method, params)
-        answer_schema = answer_schema_for_method(method, params)
-        row = {
-            "interaction_id": interaction_id,
-            "app_server_request_id": str(app_server_request_id),
-            "method": method,
-            "thread_id": _optional_str(params.get("threadId")),
-            "turn_id": _optional_str(params.get("turnId")),
-            "item_id": _optional_str(params.get("itemId")),
-            "status": "pending",
-            "params_json": json.dumps(params, ensure_ascii=False),
-            "response_json": None,
-            "created_at": created_at.isoformat(),
-            "expires_at": expires_at.isoformat(),
-            "resolved_at": None,
-            "process_generation": process_generation,
-            "auto_resolved": 0,
-            "recommended_action": recommended_action_for_status("pending"),
-            "risk_summary_json": json.dumps(risk_summary, ensure_ascii=False),
-            "answer_schema_json": json.dumps(answer_schema, ensure_ascii=False),
-            "response_redacted": 0,
-            "last_error": None,
-        }
-        self.storage.upsert_pending_interaction(row)
-        self.storage.record_pending_interaction_event(
-            interaction_id,
-            event_type="created",
-            status="pending",
-            details={
-                "method": method,
-                "kind": interaction_kind(method),
-                "threadId": row["thread_id"],
-                "turnId": row["turn_id"],
-                "itemId": row["item_id"],
-                "expiresAt": row["expires_at"],
-            },
-            created_at=row["created_at"],
+        row = record_pending_interaction(
+            self.storage, interaction_id=interaction_id, request_id=app_server_request_id,
+            method=method, params=params, process_generation=process_generation,
+            created_at=created_at, expires_at=created_at + timedelta(seconds=max(1, int(timeout_seconds))),
         )
         future: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._live[interaction_id] = LiveInteraction(
@@ -224,7 +230,7 @@ class PendingInteractionManager:
         ]
 
     def pending_count(self) -> int:
-        return self.storage.count_pending_interactions(status="pending")
+        return self.storage.count_pending_interactions(status="pending", include_pi=False)
 
     def orphan_live(self, *, process_generation: int | None, reason: str) -> None:
         timestamp = now_iso()
@@ -330,7 +336,7 @@ def interaction_kind(method: str) -> str:
         return "approval"
     if method == PERMISSIONS_APPROVAL_METHOD:
         return "permissions"
-    if method in {TOOL_USER_INPUT_METHOD, LEGACY_TOOL_USER_INPUT_METHOD}:
+    if method in USER_INPUT_METHODS:
         return "user_input"
     if method == MCP_ELICITATION_METHOD:
         return "elicitation"
@@ -348,13 +354,13 @@ def prompt_for(method: str, params: dict[str, Any]) -> str | None:
         return str(params.get("reason") or params.get("grantRoot") or "Approve file changes?")
     if method == PERMISSIONS_APPROVAL_METHOD:
         return str(params.get("reason") or "Approve requested permissions?")
-    if method in {TOOL_USER_INPUT_METHOD, LEGACY_TOOL_USER_INPUT_METHOD}:
+    if method in USER_INPUT_METHODS:
         questions = params.get("questions")
         if isinstance(questions, list):
             texts = [str(question.get("question")) for question in questions if isinstance(question, dict) and question.get("question")]
             if texts:
                 return "\n".join(texts)
-        return "Codex requested user input."
+        return "Pi requested user input." if method == PI_USER_INPUT_METHOD else "Codex requested user input."
     if method == MCP_ELICITATION_METHOD:
         return str(params.get("message") or "Codex requested MCP elicitation input.")
     return None
@@ -383,12 +389,12 @@ def interaction_row_to_tool(row: dict[str, Any]) -> dict[str, Any]:
         "terminal": status in PENDING_INTERACTION_TERMINAL_STATUSES,
         "prompt": prompt_for(method, params),
         "availableDecisions": params.get("availableDecisions"),
-        "questions": _questions_for_tool(params.get("questions")),
+        "questions": _questions_for_tool(params.get("questions"), include_hints=method == PI_USER_INPUT_METHOD),
         "answerSchema": answer_schema,
         "recommendedAction": recommended_action,
         "riskSummary": risk_summary,
-        "expires_at": row.get("expires_at"),
-        "expiresAt": row.get("expires_at"),
+        "expires_at": row.get("expires_at") or None,
+        "expiresAt": row.get("expires_at") or None,
         "created_at": row.get("created_at"),
         "createdAt": row.get("created_at"),
         "resolved_at": row.get("resolved_at"),
@@ -443,7 +449,7 @@ def risk_summary_for_method(method: str, params: dict[str, Any]) -> dict[str, An
         return {
             "level": "low",
             "category": "user_input",
-            "summary": f"Codex asks {len(questions)} question(s).",
+            "summary": f"{'Pi' if method == PI_USER_INPUT_METHOD else 'Codex'} asks {len(questions)} question(s).",
             "secretQuestionCount": sum(1 for question in questions if question.get("isSecret")),
         }
     if kind == "elicitation":
@@ -470,12 +476,12 @@ def answer_schema_for_method(method: str, params: dict[str, Any]) -> dict[str, A
             "scope": ["turn", "session"],
             "rawResponseAllowed": True,
         }
-    if method in {TOOL_USER_INPUT_METHOD, LEGACY_TOOL_USER_INPUT_METHOD}:
+    if method in USER_INPUT_METHODS:
         return {
             "type": "question_answers",
             "required": ["answers"],
-            "questions": _questions_for_tool(params.get("questions")),
-            "rawResponseAllowed": True,
+            "questions": _questions_for_tool(params.get("questions"), include_hints=method == PI_USER_INPUT_METHOD),
+            "rawResponseAllowed": method != PI_USER_INPUT_METHOD,
         }
     if method == MCP_ELICITATION_METHOD:
         return {
@@ -582,7 +588,7 @@ def _redact_response_for_storage(method: str, params: dict[str, Any], response: 
     return redacted
 
 
-def _questions_for_tool(questions: Any) -> list[dict[str, Any]]:
+def _questions_for_tool(questions: Any, *, include_hints: bool = False) -> list[dict[str, Any]]:
     if not isinstance(questions, list):
         return []
     result: list[dict[str, Any]] = []
@@ -596,6 +602,10 @@ def _questions_for_tool(questions: Any) -> list[dict[str, Any]]:
         }
         if question.get("type") is not None:
             item["type"] = str(question.get("type"))
+        if include_hints:
+            for key in ("header", "placeholder"):
+                if isinstance(question.get(key), str):
+                    item[key] = question[key]
         if isinstance(question.get("options"), list):
             item["options"] = [str(option) for option in question.get("options")]
         result.append(item)

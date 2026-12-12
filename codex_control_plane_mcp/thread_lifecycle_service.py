@@ -80,6 +80,9 @@ class ThreadLifecycleServiceMixin:
 
     async def codex_answer_pending_interaction(self, args: dict[str, Any]) -> dict[str, Any]:
         interaction_id = _required_string(args, "interaction_id")
+        row = self.storage.get_pending_interaction(interaction_id)
+        if row is not None and row["method"] == PI_USER_INPUT_METHOD:
+            return self._answer_pi_interaction(row, args)
         if self._app_server is None:
             raise pending_interaction_unavailable(
                 "Codex app-server is not live in this MCP process; pending interactions cannot be answered.",
@@ -90,6 +93,47 @@ class ThreadLifecycleServiceMixin:
             args,
             current_process_generation=self._app_server.process_generation,
         )
+
+    def _answer_pi_interaction(self, row: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        interaction_id = row["interaction_id"]
+        operation_id = row["turn_id"].removeprefix("pi:")
+        operation = self.storage.get_operation(operation_id)
+        unavailable = "The Pi question is no longer answerable on this worker."
+        if (
+            row["status"] != "pending" or operation is None
+            or operation["status"] != "waiting_for_user_input"
+            or operation["turn_id"] != row["turn_id"] or operation["thread_id"] != row["thread_id"]
+            or operation["lease_owner"] != self._worker_owner
+            or (operation["lease_expires_at"] or "") <= _now_iso()
+            or self._pi_runner is None
+        ):
+            raise pending_interaction_unavailable(unavailable, interaction_id=interaction_id)
+        question = json.loads(row["params_json"])["questions"][0]
+        answers = args.get("answers")
+        question_id = question["id"]
+        if args.get("raw_response") is not None or not isinstance(answers, dict) or set(answers) != {question_id}:
+            raise invalid_argument("Answer the one Pi question by its question id.", question_id=question_id)
+        value = answers[question_id]
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        if not isinstance(value, str) or ("options" in question and value not in question["options"]):
+            raise invalid_argument("Pi requires one text answer or an exact displayed option.", question_id=question_id)
+        reply = {"confirmed": value == "Yes"} if question["type"] == "confirm" else {"value": value}
+        if not self._pi_runner.answer(
+            session_id=row["thread_id"].removeprefix("pi:"), operation_id=operation_id,
+            interaction_id=interaction_id, response=reply,
+        ):
+            raise pending_interaction_unavailable(unavailable, interaction_id=interaction_id)
+        response = {"answers": {question_id: {"answers": [value]}}}
+        self.storage.update_pending_interaction(
+            interaction_id, status="answered", resolved_at=_now_iso(), response=response, event_type="answered",
+        )
+        self._refresh_pi_input_status(operation_id, row["turn_id"])
+        return {
+            "ok": True, "answered": True,
+            "interaction": interaction_row_to_tool(self.storage.get_pending_interaction(interaction_id)),
+            "response": response, "responseRedacted": False,
+        }
 
     async def codex_interrupt_turn(self, args: dict[str, Any]) -> dict[str, Any]:
         operation_id = _optional_string(args.get("operation_id"))

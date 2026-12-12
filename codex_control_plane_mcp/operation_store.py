@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from . import storage as _storage
+from .statuses import PI_USER_INPUT_METHOD
 
 globals().update(_storage.__dict__)
 
@@ -289,6 +290,7 @@ class OperationStoreMixin:
         worker_config_fingerprint: str | None = None,
         allow_cross_config_recovery: bool = False,
         pi_enabled: bool = True,
+        worker_id: str | None = None,
     ) -> list[dict[str, Any]]:
         startable = tuple(sorted(OPERATION_STARTABLE_STATUSES))
         placeholders = ",".join("?" for _ in startable)
@@ -302,29 +304,48 @@ class OperationStoreMixin:
               )
             """
             params.append(worker_config_fingerprint)
-        params.append(limit)
-        runner_clause = "" if pi_enabled else "AND (request_json ->> 'runner') IS NOT 'pi_rpc'"
-        rows = self.connection.execute(
-            f"""
-            SELECT *
-            FROM codex_operations
+        startable_query = f"""
+            SELECT op.*
+            FROM codex_operations AS op
             WHERE status IN ({placeholders})
               AND COALESCE(attempt_count, 0) < COALESCE(max_attempts, 3)
               AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
               AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
               {fingerprint_clause}
-              {runner_clause}
-            ORDER BY updated_at ASC
-            LIMIT ?
-            """,
-            tuple(params),
+        """
+        batch_order = "ORDER BY op.updated_at ASC LIMIT ?"
+        runner_clause = "" if pi_enabled else "AND (op.request_json ->> 'runner') IS NOT 'pi_rpc'"
+        steers = []
+        if pi_enabled and worker_id is not None:
+            # Controls get their own batch, filtered by live target owner before LIMIT.
+            steers = self.connection.execute(
+                f"""
+                {startable_query}
+                AND op.operation_type = 'steer_turn'
+                AND op.request_json ->> 'runner' = 'pi_rpc'
+                AND op.attempt_count = 0
+                AND NOT EXISTS (
+                    SELECT 1 FROM codex_operations AS target
+                    WHERE target.operation_id = substr(op.request_json ->> 'expected_turn_id', 4)
+                      AND target.status IN ('running', 'waiting_for_user_input')
+                      AND target.lease_expires_at > ?
+                      AND target.lease_owner <> ?
+                )
+                {batch_order}
+                """,
+                (*params, now, worker_id, limit),
+            ).fetchall()
+            runner_clause = "AND (op.operation_type <> 'steer_turn' OR op.request_json ->> 'runner' IS NOT 'pi_rpc')"
+        rows = self.connection.execute(
+            f"{startable_query} {runner_clause} {batch_order}",
+            (*params, limit),
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in (*steers, *rows)]
 
     def fail_expired_pi_operations(self, *, now: str) -> None:
         # An attempted prompt is never replayed, regardless of whether its receipt was stored.
         eligible = """
-            status IN ('queued', 'starting_turn', 'running')
+            status IN ('queued', 'starting_turn', 'running', 'waiting_for_user_input')
             AND attempt_count > 0
             AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
             AND request_json ->> 'runner' = 'pi_rpc'
@@ -348,6 +369,14 @@ class OperationStoreMixin:
         self.connection.executemany(
             "UPDATE codex_prompt_submissions SET status = 'failed', updated_at = ? WHERE operation_id = ?",
             [(now, row["operation_id"]) for row in rows],
+        )
+        self.connection.executemany(
+            """
+            UPDATE pending_interactions
+            SET status = 'failed', resolved_at = ?, last_error = 'The Pi worker lease expired.'
+            WHERE status = 'pending' AND method = ? AND turn_id = ?
+            """,
+            [(now, PI_USER_INPUT_METHOD, f"pi:{row['operation_id']}") for row in rows],
         )
         self.connection.commit()
 

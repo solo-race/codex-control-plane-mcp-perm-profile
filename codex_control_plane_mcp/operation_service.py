@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from . import tools as _tools
+from .config import _canonical_platform_path, clean_windows_path
 
 globals().update(_tools.__dict__)
 
@@ -1412,6 +1413,11 @@ class OperationServiceMixin:
             self._validate_pi_submission(args, operation_type)
         elif any(args.get(key) is not None for key in PI_SELECTION_FIELDS):
             raise invalid_argument("provider, model_id and thinking_level are only supported by pi_rpc.")
+        cwd_receipt = {}
+        if is_pi and operation_type == "start_chat" and (submitted_cwd := _optional_string(args.get("cwd"))):
+            # Success confirms the caller's cwd was accepted for the task.
+            # A digest lets clients verify this without unredacting local paths.
+            cwd_receipt["acceptedCwdSha256"] = hashlib.sha256(submitted_cwd.encode("utf-8")).hexdigest()
         model = _optional_string(args.get("model"))
         reasoning_effort = _optional_string(args.get("reasoning_effort"))
         if operation_type == "steer_turn" and (model is not None or reasoning_effort is not None):
@@ -1436,7 +1442,7 @@ class OperationServiceMixin:
         if explicit_client_request_id:
             existing = self.storage.get_operation_by_client_request_id(explicit_client_request_id)
             if existing is not None:
-                _require_same_operation_submission(existing, runner, operation_type, args)
+                self._require_same_operation_submission(existing, runner, operation_type, args)
                 self._ensure_operation_scheduling(
                     existing,
                     agent_id=agent_id,
@@ -1454,9 +1460,9 @@ class OperationServiceMixin:
                 )
                 status["idempotent"] = True
                 status["idempotencyScope"] = "operation"
-                return status
+                return {**status, **cwd_receipt}
 
-        if operation_type == "start_chat" and not _optional_string(args.get("project_id")):
+        if operation_type == "start_chat" and not is_pi and not _optional_string(args.get("project_id")):
             raise invalid_argument("codex_submit_task start_chat requires project_id")
         if operation_type == "send_message" and not _optional_string(args.get("chat_id")):
             raise invalid_argument("codex_submit_task send_message requires chat_id")
@@ -1498,7 +1504,22 @@ class OperationServiceMixin:
         project_path: str | None = None
         input_item_state: dict[str, Any] | None = None
 
-        if is_pi:
+        if is_pi and operation_type == "steer_turn":
+            initial_thread_id = _required_string(args, "thread_id")
+            expected_turn_id = _required_string(args, "expected_turn_id")
+            target = self._validate_pi_steer_target(thread_id=initial_thread_id, turn_id=expected_turn_id)
+            if initial_chat_id not in (None, initial_thread_id) or project_id not in (None, target["project_id"]):
+                raise invalid_argument("The Pi steer target does not match chat_id or project_id.")
+            initial_chat_id = initial_thread_id
+            project_id = target["project_id"]
+            project_path = self._validate_pi_cwd(target["cwd"], bound=True)
+            if (requested_cwd := _optional_string(args.get("cwd"))) and self._validate_pi_cwd(requested_cwd) != project_path:
+                raise invalid_argument("Pi cwd must match the session binding.", project_path=project_path)
+            actual_args.update(
+                chat_id=initial_chat_id, thread_id=initial_thread_id, expected_turn_id=expected_turn_id,
+                project_id=project_id, cwd=project_path,
+            )
+        elif is_pi:
             initial_chat_id, project_id, project_path = self._resolve_pi_submission(
                 operation_type, operation_id, initial_chat_id, project_id, args.get("cwd"),
             )
@@ -1715,7 +1736,9 @@ class OperationServiceMixin:
             "project_id": project_id,
             "chat_id": initial_chat_id,
             "thread_id": initial_thread_id,
-            "turn_id": _optional_string(actual_args.get("expected_turn_id")) if operation_type == "steer_turn" else None,
+            # Pi steer targets an existing turn, but this row must not be
+            # recovered as a turn that already started.
+            "turn_id": _optional_string(actual_args.get("expected_turn_id")) if operation_type == "steer_turn" and not is_pi else None,
             "workflow_id": _optional_string(args.get("workflow_id")),
             "cwd": project_path,
             "title": _optional_string(args.get("title")),
@@ -1747,8 +1770,9 @@ class OperationServiceMixin:
             if not created:
                 if prompt_submission_id:
                     self.storage.update_prompt_submission(prompt_submission_id, status="failed", updated_at=_now_iso())
-                _require_same_operation_submission(
-                    operation, runner, operation_type, args, resolved_pi_cwd=project_path if is_pi else None,
+                self._require_same_operation_submission(
+                    operation, runner, operation_type, args,
+                    resolved_pi_cwd=project_path if is_pi else None,
                 )
             self.storage._sqlite_retry(
                 lambda: self._ensure_operation_scheduling(
@@ -1777,21 +1801,25 @@ class OperationServiceMixin:
         status = self._operation_status_payload(operation, last_messages=10, message_max_chars=8000)
         status["idempotent"] = not created
         status.update(self._dedup_metadata_for_result(dedup_metadata))
-        return status
+        return {**status, **cwd_receipt}
 
     def _validate_pi_submission(self, args: dict[str, Any], operation_type: str) -> None:
         if self._pi_runner is None:
             raise invalid_argument("The pi_rpc runner is not enabled on this control plane.")
-        if operation_type not in {"start_chat", "send_message"}:
-            raise invalid_argument("pi_rpc only supports start_chat and send_message.")
+        if operation_type not in {"start_chat", "send_message", "steer_turn"}:
+            raise invalid_argument("pi_rpc only supports start_chat, send_message and steer_turn.")
+        steer = operation_type == "steer_turn"
         unsupported = [
             key for key in (
                 "sandbox", "approval_policy", "model", "reasoning_effort", "collaboration_mode",
                 "fork_config", "output_schema", "input_items", "workflow_id", "source_thread_id",
-                "thread_id", "expected_turn_id",
             )
             if args.get(key) not in (None, "")
         ]
+        if steer:
+            unsupported.extend(key for key in (*PI_SELECTION_FIELDS, "title") if args.get(key) is not None)
+        else:
+            unsupported.extend(key for key in ("thread_id", "expected_turn_id") if args.get(key) not in (None, ""))
         unsupported.extend(key for key in ("ephemeral", "force", "allow_historical_continuation") if args.get(key))
         if unsupported:
             raise invalid_argument("These options are not supported by the native Pi runner.", unsupported=unsupported)
@@ -1804,27 +1832,81 @@ class OperationServiceMixin:
         if thinking_level is not None and thinking_level not in PI_THINKING_LEVELS:
             raise invalid_argument("Unsupported Pi thinking_level.", allowed_levels=list(PI_THINKING_LEVELS))
 
-    def _registered_pi_project_path(self, project_id: str, *, bound_cwd: str | None = None) -> str:
-        project = self.catalog.get_registered_project(project_id)
-        if project is None:
-            raise project_not_found(project_id)
-        path = project.path
-        if not Path(path).is_dir():
-            raise invalid_argument("The registered Pi project is not a directory.", project_path=path)
-        if bound_cwd is not None and bound_cwd != path:
-            raise invalid_argument("The registered Pi project cwd no longer matches the session binding.")
-        return path
+    def _pi_steer_target(self, turn_id: str | None) -> dict[str, Any] | None:
+        return self.storage.get_operation(turn_id.removeprefix("pi:")) if turn_id and turn_id.startswith("pi:") else None
+
+    def _validate_pi_steer_target(self, *, thread_id: str, turn_id: str) -> dict[str, Any]:
+        target = self._pi_steer_target(turn_id)
+        if (
+            not target
+            or target["status"] not in {"running", "waiting_for_user_input"}
+            or target["operation_type"] not in {"start_chat", "send_message"}
+            or target["thread_id"] != thread_id
+            or target["turn_id"] != turn_id
+            or _operation_request_from_row(target).get("runner") != "pi_rpc"
+            or _safe_json_dict(target.get("result_json")).get("promptDisposition") != "started"
+            or not target.get("lease_owner")
+            or (target.get("lease_expires_at") or "") <= _now_iso()
+        ):
+            raise invalid_argument("The requested Pi turn is not active in this session.", expected_turn_id=turn_id)
+        return target
+
+    def _can_schedule_pi_steer_here(self, operation: dict[str, Any]) -> bool:
+        if operation["operation_type"] != "steer_turn":
+            return True
+        request = _operation_request_from_row(operation)
+        if request.get("runner") != "pi_rpc":
+            return True
+        target = self._pi_steer_target(_optional_string(request.get("expected_turn_id")))
+        # If the target ended or its lease expired, let a worker finish the steer
+        # with a not-sent receipt instead of leaving it queued.
+        return not (
+            target
+            and target["status"] in {"running", "waiting_for_user_input"}
+            and target.get("lease_owner") not in (None, self._worker_owner)
+            and (target.get("lease_expires_at") or "") > _now_iso()
+        )
+
+    def _validate_pi_cwd(self, cwd: str | None, *, bound: bool = False) -> str:
+        path = Path(clean_windows_path(cwd))
+        if not path.is_absolute():
+            raise invalid_argument("Pi requires an existing absolute cwd.")
+        try:
+            resolved = path.resolve(strict=True)
+            is_directory = resolved.is_dir()
+        except (OSError, RuntimeError, ValueError):
+            is_directory = False
+        if not is_directory:
+            raise invalid_argument("Pi requires an existing absolute cwd.")
+        canonical = _canonical_platform_path(resolved)
+        if not is_allowed_path(canonical, self.config.allowed_roots):
+            raise invalid_argument("Pi cwd is outside the allowlist.", cwd=canonical)
+        if bound and canonical != cwd:
+            raise invalid_argument("Pi cwd no longer matches the session binding.")
+        return canonical
 
     def _resolve_pi_submission(
         self, operation_type: str, operation_id: str, chat_id: str | None, project_id: str | None, cwd: Any,
     ) -> tuple[str, str, str]:
+        requested_cwd = _optional_string(cwd)
         if operation_type == "start_chat":
             if chat_id is not None:
                 raise invalid_argument("pi_rpc start_chat creates a new session; omit chat_id.")
-            if not project_id:
-                raise invalid_argument("codex_submit_task start_chat requires project_id")
             chat_id = f"pi:{operation_id}"
-            project_path = self._registered_pi_project_path(project_id)
+            if requested_cwd is not None:
+                project_path = self._validate_pi_cwd(requested_cwd)
+                registered_ids = [project.project_id for project in self.catalog.registered_projects_at(project_path)]
+                project_ids = registered_ids or [project_id_for_path(project_path)]
+                if project_id is not None and project_id not in project_ids:
+                    raise invalid_argument("Pi cwd does not match project_id.", project_id=project_id)
+                project_id = project_id or project_ids[0]
+            else:
+                if project_id is None:
+                    raise invalid_argument("Pi start_chat requires an absolute cwd or a registered project_id.")
+                project = self.catalog.get_registered_project(project_id)
+                if project is None:
+                    raise project_not_found(project_id)
+                project_path = self._validate_pi_cwd(project.path)
         else:
             if not chat_id:
                 raise invalid_argument("codex_submit_task send_message requires chat_id")
@@ -1843,10 +1925,46 @@ class OperationServiceMixin:
             if project_id and project_id != origin["project_id"]:
                 raise invalid_argument("The Pi session belongs to a different project.", chat_id=chat_id)
             project_id = origin["project_id"]
-            project_path = self._registered_pi_project_path(project_id, bound_cwd=str(origin["cwd"] or ""))
-        if cwd and path_key(cwd) != path_key(project_path):
-            raise invalid_argument("Pi cwd must match the session project path.", project_path=project_path)
+            project_path = self._validate_pi_cwd(origin["cwd"], bound=True)
+            if requested_cwd is not None and self._validate_pi_cwd(requested_cwd) != project_path:
+                raise invalid_argument("Pi cwd must match the session binding.", project_path=project_path)
         return chat_id, project_id, project_path
+
+    def _require_same_operation_submission(
+        self, operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any],
+        *, resolved_pi_cwd: str | None = None,
+    ) -> None:
+        request = _operation_request_from_row(operation)
+        if request.get("runner", "codex_app_server") != runner:
+            raise invalid_argument("This client_request_id already belongs to a different runner.")
+        if runner != "pi_rpc":
+            return
+        chat_id = _optional_string(args.get("chat_id"))
+        project_id = _optional_string(args.get("project_id"))
+        requested_cwd = _optional_string(args.get("cwd"))
+        if operation_type == "start_chat":
+            same_target = chat_id is None and (project_id is not None or requested_cwd is not None)
+        elif operation_type == "steer_turn":
+            same_target = (
+                chat_id in (None, operation["thread_id"])
+                and _optional_string(args.get("thread_id")) == operation["thread_id"]
+                and _optional_string(args.get("expected_turn_id")) == request.get("expected_turn_id")
+                and _optional_string(args.get("message")) == request.get("message")
+            )
+        else:
+            same_target = chat_id == operation["thread_id"]
+        bound_cwd = self._validate_pi_cwd(operation["cwd"], bound=True)
+        if resolved_pi_cwd is None and requested_cwd is not None:
+            resolved_pi_cwd = self._validate_pi_cwd(requested_cwd)
+        if (
+            operation["operation_type"] != operation_type
+            or not same_target
+            or project_id not in (None, operation["project_id"])
+            or resolved_pi_cwd not in (None, bound_cwd)
+        ):
+            raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
+        if any(args.get(key) != request.get(key) for key in PI_SELECTION_FIELDS):
+            raise invalid_argument("This client request ID belongs to a different Pi selection.")
 
     def codex_get_operation_status(self, args: dict[str, Any]) -> dict[str, Any]:
         operation_id = _required_string(args, "operation_id")
@@ -1865,7 +1983,7 @@ class OperationServiceMixin:
             include_events=bool(args.get("include_events", False)),
         )
 
-    def _schedule_operation_if_needed(self, operation: dict[str, Any]) -> None:
+    def _schedule_operation_if_needed(self, operation: dict[str, Any], *, affinity_checked: bool = False) -> None:
         operation_id = str(operation.get("operation_id") or "")
         if not operation_id:
             return
@@ -1876,6 +1994,8 @@ class OperationServiceMixin:
         if str(operation.get("status") or "") not in OPERATION_STARTABLE_STATUSES:
             return
         if self._operation_config_mismatch(operation):
+            return
+        if not affinity_checked and not self._can_schedule_pi_steer_here(operation):
             return
         task = self._operation_tasks.get(operation_id)
         if task is not None and not task.done():
@@ -1911,8 +2031,9 @@ class OperationServiceMixin:
             worker_config_fingerprint=self._config_fingerprint,
             allow_cross_config_recovery=self._allow_cross_config_recovery,
             pi_enabled=self._pi_runner is not None,
+            worker_id=self._worker_owner,
         ):
-            self._schedule_operation_if_needed(operation)
+            self._schedule_operation_if_needed(operation, affinity_checked=True)
 
     async def _operation_heartbeat_loop(self, operation_id: str) -> None:
         while True:
@@ -1966,7 +2087,9 @@ class OperationServiceMixin:
         operation = self.storage.get_operation(operation_id) or operation
         heartbeat_task = asyncio.create_task(self._operation_heartbeat_loop(operation_id), name=f"codex-operation-heartbeat-{operation_id}")
         try:
-            if is_pi:
+            if is_pi and operation_type_for_guard == "steer_turn":
+                await self._run_pi_steer(operation, payload)
+            elif is_pi:
                 await self._run_pi_operation(operation, payload)
             else:
                 payload["_operation_id"] = operation_id
@@ -2294,21 +2417,71 @@ class OperationServiceMixin:
                     self.storage.update_prompt_submission_by_operation(operation_id, status="failed", updated_at=_now_iso())
             self.storage.release_operation_lease(operation_id, lease_owner=self._worker_owner, updated_at=_now_iso())
 
+    async def _run_pi_steer(self, operation: dict[str, Any], payload: dict[str, Any]) -> None:
+        operation_id = operation["operation_id"]
+        thread_id, turn_id = operation["thread_id"], payload["expected_turn_id"]
+        outcome, disposition, error = "not_sent", None, None
+        try:
+            target = self._validate_pi_steer_target(thread_id=thread_id, turn_id=turn_id)
+            # Submission bound project/cwd to this target. Steer only writes to
+            # the process already running that turn; it does not open the cwd.
+            if target["lease_owner"] != self._worker_owner:
+                raise invalid_argument("The Pi steer target is not bound to this worker.")
+            timeout = _bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200)
+            self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
+            outcome = "unknown"
+            receipt = await self._pi_runner.steer(
+                session_id=thread_id.removeprefix("pi:"), target_operation_id=target["operation_id"],
+                operation_id=operation_id, message=payload["message"], timeout=timeout,
+            )
+            outcome, error = receipt.status, receipt.error
+            if outcome in {"queued", "handled"}:
+                outcome, disposition = "accepted", outcome
+        except asyncio.CancelledError:
+            error = "Worker stopped before Pi confirmed steer; it was not retried."
+            raise
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            self._finish_pi_operation(operation, {
+                "steerState": {"accepted": outcome == "accepted", "outcome": outcome, "disposition": disposition},
+            }, "completed" if outcome == "accepted" else "failed", error=error)
+
+    def _refresh_pi_input_status(self, operation_id: str, turn_id: str) -> None:
+        operation = self.storage.get_operation(operation_id)
+        if (
+            operation["status"] == "waiting_for_user_input"
+            and not self.storage.list_pending_interactions(turn_id=turn_id, status="pending", limit=1)
+        ):
+            status = "running" if _safe_json_dict(operation.get("result_json")).get("promptAcceptedAt") else "starting_turn"
+            now = _now_iso()
+            self.storage.update_operation(operation_id, status=status, phase=status, updated_at=now)
+            self.storage.update_prompt_submission_by_operation(operation_id, status=status, updated_at=now)
+
     async def _run_pi_operation(self, operation: dict[str, Any], payload: dict[str, Any]) -> None:
         operation_id = str(operation["operation_id"])
         thread_id = str(operation["thread_id"])
+        session_id = thread_id.removeprefix("pi:")
         turn_id = f"pi:{operation_id}"
+        resume = operation["operation_type"] == "send_message"
         state: dict[str, Any] = {}
 
-        def accepted(disposition: str) -> None:
+        def accepted(disposition: str, session_file: Path) -> None:
+            if not resume:
+                state["_piSessionFile"] = str(session_file)
             state["promptAcceptedAt"] = _now_iso()
             state["promptDisposition"] = disposition
+            status = (
+                "waiting_for_user_input"
+                if self.storage.list_pending_interactions(turn_id=turn_id, status="pending", limit=1)
+                else "running"
+            )
             self.storage.update_operation(
-                operation_id, status="running", phase="running", turn_id=turn_id,
+                operation_id, status=status, phase=status, turn_id=turn_id,
                 result_json=json.dumps(state), updated_at=state["promptAcceptedAt"],
             )
             self.storage.update_prompt_submission_by_operation(
-                operation_id, status="running", turn_id=turn_id, updated_at=state["promptAcceptedAt"],
+                operation_id, status=status, turn_id=turn_id, updated_at=state["promptAcceptedAt"],
             )
             self.storage.update_operation_scheduling(
                 operation_id, queue_status="running", queued_reason=None, updated_at=state["promptAcceptedAt"],
@@ -2324,22 +2497,64 @@ class OperationServiceMixin:
         def selected(selection: dict[str, str]) -> None:
             state["prePromptSelection"] = selection
 
+        def question_opened(question: PiQuestion) -> None:
+            field = {
+                "id": question.interaction_id, "header": question.title,
+                "question": question.message or question.title, "type": question.method,
+            }
+            if question.method == "select":
+                field["options"] = question.options
+            elif question.method == "confirm":
+                field["options"] = ["Yes", "No"]
+            elif question.placeholder is not None:
+                field["placeholder"] = question.placeholder
+            now = datetime.now(timezone.utc)
+            record_pending_interaction(
+                self.storage, interaction_id=question.interaction_id, request_id=question.request_id,
+                method=PI_USER_INPUT_METHOD, params={"threadId": thread_id, "turnId": turn_id, "questions": [field]},
+                created_at=now,
+                expires_at=now + timedelta(milliseconds=question.timeout_ms) if question.timeout_ms else None,
+            )
+            self.storage.update_operation(
+                operation_id, status="waiting_for_user_input", phase="waiting_for_user_input",
+                turn_id=turn_id, updated_at=now.isoformat(),
+            )
+            self.storage.update_prompt_submission_by_operation(
+                operation_id, status="waiting_for_user_input", turn_id=turn_id, updated_at=now.isoformat(),
+            )
+
+        def question_closed(interaction_id: str, status: str) -> None:
+            row = self.storage.get_pending_interaction(interaction_id)
+            if row is not None and row["status"] == "pending":
+                self.storage.update_pending_interaction(
+                    interaction_id, status=status, resolved_at=_now_iso(), event_type=status,
+                )
+            self._refresh_pi_input_status(operation_id, turn_id)
+
         try:
             self.storage.update_operation(operation_id, status="starting_turn", phase="starting_turn", updated_at=_now_iso())
-            cwd = self._registered_pi_project_path(operation["project_id"], bound_cwd=operation["cwd"])
+            cwd = self._validate_pi_cwd(operation["cwd"], bound=True)
+            saved_session_file = None
+            if resume:
+                origin = self.storage.get_operation(session_id) or {}
+                saved_session_file = _safe_json_dict(origin.get("result_json")).get("_piSessionFile")
             result = await self._pi_runner.run(
-                session_id=thread_id.removeprefix("pi:"),
+                session_id=session_id,
                 operation_id=operation_id,
                 cwd=Path(cwd),
-                resume=operation["operation_type"] == "send_message",
+                resume=resume,
+                saved_session_file=Path(saved_session_file) if saved_session_file else None,
+                title=operation.get("title"),
                 message=payload["message"],
-                timeout=_bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200),
+                timeout=_bounded_int(payload["timeout_seconds"], 1, 7200) if "timeout_seconds" in payload else None,
                 on_accepted=accepted,
                 on_progress=progress,
                 provider=payload.get("provider"),
                 model_id=payload.get("model_id"),
                 thinking_level=payload.get("thinking_level"),
                 on_selection=selected,
+                on_question=question_opened,
+                on_question_closed=question_closed,
             )
             if result.settled:
                 state["settledAt"] = _now_iso()
@@ -2415,7 +2630,8 @@ class OperationServiceMixin:
         thread_id = _optional_string(latest.get("thread_id"))
         is_pi = _operation_request_from_row(latest).get("runner") == "pi_rpc"
         turn_status: dict[str, Any] | None = None
-        if is_pi:
+        is_pi_steer = is_pi and latest["operation_type"] == "steer_turn"
+        if is_pi and not is_pi_steer:
             pi_state = _safe_json_dict(latest.get("result_json"))
             turn_status = {
                 "source": "pi_rpc",
@@ -2433,7 +2649,7 @@ class OperationServiceMixin:
                 turn_status["progressEvents"] = [{**progress, "text": progress["text"][-progress_max_chars:]}]
                 turn_status["progressEventCount"] = 1
                 turn_status["latestProgressAt"] = progress["observedAt"]
-        elif turn_id:
+        elif not is_pi and turn_id:
             try:
                 turn_status = self.codex_get_turn_status(
                     {
@@ -2453,7 +2669,7 @@ class OperationServiceMixin:
             except CodexMcpError:
                 turn_status = None
         response = _operation_row_to_tool(latest)
-        if is_pi:
+        if is_pi and not is_pi_steer:
             response["runner"] = "pi_rpc"
             response["runnerState"] = {"promptAcceptedAt": pi_state.get("promptAcceptedAt")}
             if pi_state.get("promptDisposition"):
@@ -2595,11 +2811,17 @@ class OperationServiceMixin:
             response["tokenUsage"] = turn_status.get("tokenUsage")
             response["modelReroutes"] = turn_status.get("modelReroutes") or []
             response["warnings"] = turn_status.get("warnings") or []
-        pending_interactions = [] if is_pi else self._pending_interactions_for_context(
-            thread_id=thread_id, turn_id=turn_id, status="pending", limit=20,
-        )
-        if not pending_interactions:
-            pending_interactions = (turn_status or {}).get("pendingInteractions") or []
+        if is_pi:
+            pending_interactions = [
+                _pending_interaction_summary(row)
+                for row in self.storage.list_pending_interactions(turn_id=turn_id, status="pending", limit=20)
+            ] if turn_id and not is_pi_steer else []
+            if turn_status is not None:
+                turn_status["pendingInteractions"] = pending_interactions
+        else:
+            pending_interactions = self._pending_interactions_for_context(
+                thread_id=thread_id, turn_id=turn_id, status="pending", limit=20,
+            ) or (turn_status or {}).get("pendingInteractions") or []
         response["pendingInteractions"] = pending_interactions
         final_report = self._operation_final_report(
             latest,
@@ -2619,7 +2841,7 @@ class OperationServiceMixin:
             str(response.get("operationType") or "") == "steer_turn"
             and str(response.get("status") or "") in OPERATION_STARTABLE_STATUSES
         )
-        if pending_interactions and pending_can_drive_operation and str(response.get("status") or "") not in OPERATION_TERMINAL_STATUSES:
+        if not is_pi and pending_interactions and pending_can_drive_operation and str(response.get("status") or "") not in OPERATION_TERMINAL_STATUSES:
             waiting_status = "waiting_for_user_input" if any(item.get("kind") == "user_input" for item in pending_interactions) else "waiting_for_approval"
             response["status"] = waiting_status
             response["phase"] = waiting_status
@@ -3155,32 +3377,6 @@ def _resource_keys_value(value: Any) -> list[str]:
     if len(keys) > 50:
         raise invalid_argument("Too many resource_keys.", maxItems=50, actualItems=len(keys))
     return keys
-
-
-def _require_same_operation_submission(
-    operation: dict[str, Any], runner: str, operation_type: str, args: dict[str, Any], *, resolved_pi_cwd: str | None = None,
-) -> None:
-    request = _operation_request_from_row(operation)
-    if request.get("runner", "codex_app_server") != runner:
-        raise invalid_argument("This client_request_id already belongs to a different runner.")
-    if runner != "pi_rpc":
-        return
-    chat_id = _optional_string(args.get("chat_id"))
-    project_id = _optional_string(args.get("project_id"))
-    if operation_type == "start_chat":
-        same_target = chat_id is None and project_id == operation["project_id"]
-    else:
-        same_target = chat_id == operation["thread_id"] and project_id in (None, operation["project_id"])
-    requested_cwd = args.get("cwd")
-    if (
-        operation["operation_type"] != operation_type
-        or not same_target
-        or (resolved_pi_cwd is not None and resolved_pi_cwd != operation["cwd"])
-        or (requested_cwd and path_key(requested_cwd) != path_key(operation["cwd"]))
-    ):
-        raise invalid_argument("This client request ID belongs to a different Pi operation or project.")
-    if any(args.get(key) != request.get(key) for key in PI_SELECTION_FIELDS):
-        raise invalid_argument("This client request ID belongs to a different Pi selection.")
 
 
 def _thread_mode_value(value: Any, *, operation_type: str) -> str:

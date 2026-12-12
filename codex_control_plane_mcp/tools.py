@@ -63,8 +63,8 @@ from .hook_history import HOOK_HISTORY_PREFIX
 from .hook_installer import hook_status as installed_hook_status
 from .logging_utils import get_logger
 from .models import Chat, Project, TranscriptMessage, TranscriptSummary, TranscriptTurn
-from .pending_interactions import PendingInteractionManager, interaction_row_to_tool
-from .pi_rpc import PiRpcRunner
+from .pending_interactions import PI_USER_INPUT_METHOD, PendingInteractionManager, interaction_row_to_tool, record_pending_interaction
+from .pi_rpc import PiQuestion, PiRpcRunner
 from .plan_quality import classify_plan_artifact, classify_plan_text, plan_candidate_payload, plan_hash_for_text, plan_quality_payload
 from .prompt_dedup import DEFAULT_PROMPT_SIMILARITY_THRESHOLD, normalize_prompt, prompt_hash, prompt_similarity
 from .protocol import with_output_schema
@@ -603,17 +603,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_submit_task",
-        "description": "Durably queue a task and return immediately with operationId. Defaults to Codex. For new work, pass project_id from codex_list_projects.projectId; project name or project path are accepted as aliases and MCP stores the canonical projectId. Use codex_get_operation_status to poll threadId, turnId, messages, pending interactions, and completion.",
+        "description": "Durably queue a task and return immediately with operationId. Defaults to Codex. For new Codex work, pass project_id from codex_list_projects.projectId; project name or project path are accepted as aliases and MCP stores the canonical projectId. For new Pi work, pass an absolute cwd under an allowed root. Use codex_get_operation_status to poll threadId, turnId, messages, pending interactions, and completion.",
         "inputSchema": {
             "type": "object",
             "required": ["operation_type"],
             "properties": {
                 "operation_type": {"type": "string", "enum": ["start_chat", "send_message", "execute_plan", "steer_turn", "fork_thread"]},
-                "runner": {"type": "string", "enum": ["codex_app_server", "pi_rpc"], "default": "codex_app_server", "description": "pi_rpc is opt-in, uses native Pi tools in a registered project, and supports start_chat and send_message."},
+                "runner": {"type": "string", "enum": ["codex_app_server", "pi_rpc"], "default": "codex_app_server", "description": "pi_rpc is opt-in, uses native Pi tools in the task's working directory, and supports start_chat, send_message and steer_turn."},
                 "client_request_id": {
                     "type": ["string", "null"],
                     "default": None,
-                    "description": "Stable retry idempotency key. If omitted, MCP creates a new operation and relies on prompt deduplication to prevent active duplicate turns.",
+                    "description": "Stable retry idempotency key. If omitted, MCP creates a new operation; prompt deduplication applies only to operations that start a turn.",
                 },
                 "agent_id": {
                     "type": ["string", "null"],
@@ -649,7 +649,7 @@ TOOLS: list[dict[str, Any]] = [
                 "project_id": {
                     "type": ["string", "null"],
                     "default": None,
-                    "description": "Project reference for start_chat and other project-scoped operations. Prefer the canonical projectId returned by codex_list_projects; the listed project name or full project path are also accepted and canonicalized before durable writes.",
+                    "description": "Project reference. Codex accepts the listed ID, name, or path. For Pi start_chat, prefer cwd; a registered project ID is still accepted and must match cwd if both are supplied.",
                 },
                 "chat_id": {"type": ["string", "null"], "default": None},
                 "thread_id": {
@@ -665,7 +665,7 @@ TOOLS: list[dict[str, Any]] = [
                 "expected_turn_id": {
                     "type": ["string", "null"],
                     "default": None,
-                    "description": "Required for operation_type='steer_turn'. Active turn id precondition passed to Codex app-server.",
+                    "description": "Required for operation_type='steer_turn'. Exact active Codex or Pi turn ID.",
                 },
                 "workflow_id": {"type": ["string", "null"], "default": None},
                 "message": {
@@ -706,7 +706,7 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "title": {"type": ["string", "null"], "default": None},
-                "cwd": {"type": ["string", "null"], "default": None},
+                "cwd": {"type": ["string", "null"], "default": None, "description": "For Pi start_chat, an absolute path to an existing directory under an allowed root; no registration is required. Pi send_message inherits the original directory."},
                 "model": {
                     "type": ["string", "null"],
                     "minLength": 1,
@@ -745,7 +745,11 @@ TOOLS: list[dict[str, Any]] = [
                 "approval_policy": {"type": ["string", "null"], "enum": ["never", "on-request", "on-failure", "untrusted", "respect_existing", "never_auto_approve", None], "default": "on-request"},
                 "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", "danger-full-access", "respect_existing", None], "default": "read-only"},
                 "force": {"type": "boolean", "default": False},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200, "default": DEFAULT_TOOL_START_TIMEOUT_SECONDS},
+                "timeout_seconds": {
+                    "type": "integer", "minimum": 1, "maximum": 7200,
+                    "description": "Pi start_chat/send_message: optional whole-turn budget; no turn deadline if omitted. "
+                    "Codex and Pi steer keep their 300-second default RPC timeout.",
+                },
                 "first_message_max_chars": {"type": "integer", "minimum": 500, "maximum": 200000, "default": 8000},
             },
             "additionalProperties": False,
@@ -770,7 +774,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_list_pending_interactions",
-        "description": "List pending Codex app-server approval/input/elicitation requests waiting for the orchestrator.",
+        "description": "List pending Codex approval/input/elicitation and Pi input requests waiting for the orchestrator.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -790,7 +794,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_answer_pending_interaction",
-        "description": "Answer a pending Codex app-server approval/input/elicitation request so the active turn can continue.",
+        "description": "Answer a pending Codex approval/input/elicitation or Pi input request so the active turn can continue.",
         "inputSchema": {
             "type": "object",
             "required": ["interaction_id"],
@@ -2503,6 +2507,19 @@ def _operation_row_to_tool(row: dict[str, Any]) -> dict[str, Any]:
             "targetTurnId": result_steer_state.get("targetTurnId") or row.get("turn_id") or request_payload.get("expected_turn_id"),
             "clientUserMessageId": client_user_message_id,
         }
+        if request_payload.get("runner") == "pi_rpc":
+            result["runner"] = "pi_rpc"
+            outcome = result_steer_state.get("outcome")
+            if outcome is None:
+                if row.get("status") in OPERATION_TERMINAL_STATUSES:
+                    outcome = "unknown" if row.get("attempt_count") else "not_sent"
+                else:
+                    outcome = "pending"
+            result["steerState"].update(
+                accepted=result_steer_state.get("accepted") is True,
+                outcome=outcome,
+                disposition=result_steer_state.get("disposition"),
+            )
     if row.get("operation_type") == "fork_thread":
         result_fork_state = result_payload.get("forkState") if isinstance(result_payload.get("forkState"), dict) else {}
         result["forkState"] = {
@@ -2559,6 +2576,8 @@ def _operation_next_action(payload: dict[str, Any]) -> str:
     if status == "running":
         return "poll_operation_status" if payload.get("runner") == "pi_rpc" else "poll_turn_status"
     if status == "completed":
+        if payload.get("operationType") == "steer_turn" and payload.get("runner") == "pi_rpc":
+            return "none"
         if payload.get("operationType") == "fork_thread" and not payload.get("turnId"):
             return "read_forked_thread"
         return "read_final_report"

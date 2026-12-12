@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from . import storage as _storage
+from .statuses import PI_USER_INPUT_METHOD
 
 globals().update(_storage.__dict__)
 
@@ -193,22 +194,24 @@ class DiagnosticStoreMixin:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def count_pending_interactions(self, *, status: str = "pending") -> int:
+    def count_pending_interactions(self, *, status: str = "pending", include_pi: bool = True) -> int:
         row = self.connection.execute(
-            "SELECT COUNT(*) AS count FROM pending_interactions WHERE status = ?",
-            (status,),
+            "SELECT COUNT(*) AS count FROM pending_interactions WHERE status = ? AND (? OR method <> ?)",
+            (status, include_pi, PI_USER_INPUT_METHOD),
         ).fetchone()
         return int(row["count"] if row is not None else 0)
 
     def expire_pending_interactions(self, *, expires_before: str, resolved_at: str, reason: str) -> int:
+        # Pi expiry is handled by the worker that owns the live dialog.
         rows = self.connection.execute(
             """
             SELECT interaction_id
             FROM pending_interactions
             WHERE status = 'pending'
               AND expires_at <= ?
+              AND method <> ?
             """,
-            (expires_before,),
+            (expires_before, PI_USER_INPUT_METHOD),
         ).fetchall()
         cursor = self.connection.execute(
             """
@@ -218,8 +221,9 @@ class DiagnosticStoreMixin:
               last_error = COALESCE(last_error, ?)
             WHERE status = 'pending'
               AND expires_at <= ?
+              AND method <> ?
             """,
-            (resolved_at, reason, expires_before),
+            (resolved_at, reason, expires_before, PI_USER_INPUT_METHOD),
         )
         for row in rows:
             self._record_pending_interaction_event_uncommitted(
@@ -233,45 +237,18 @@ class DiagnosticStoreMixin:
         return int(cursor.rowcount)
 
     def mark_pending_interactions_orphaned(self, *, process_generation: int | None, reason: str, resolved_at: str) -> int:
-        if process_generation is None:
-            rows = self.connection.execute(
-                """
-                SELECT interaction_id
-                FROM pending_interactions
-                WHERE status = 'pending'
-                """
-            ).fetchall()
-            cursor = self.connection.execute(
-                """
-                UPDATE pending_interactions SET
-                  status = 'orphaned_after_app_server_exit',
-                  resolved_at = COALESCE(resolved_at, ?),
-                  last_error = COALESCE(last_error, ?)
-                WHERE status = 'pending'
-                """,
-                (resolved_at, reason),
-            )
-        else:
-            rows = self.connection.execute(
-                """
-                SELECT interaction_id
-                FROM pending_interactions
-                WHERE status = 'pending'
-                  AND (process_generation = ? OR process_generation IS NULL)
-                """,
-                (process_generation,),
-            ).fetchall()
-            cursor = self.connection.execute(
-                """
-                UPDATE pending_interactions SET
-                  status = 'orphaned_after_app_server_exit',
-                  resolved_at = COALESCE(resolved_at, ?),
-                  last_error = COALESCE(last_error, ?)
-                WHERE status = 'pending'
-                  AND (process_generation = ? OR process_generation IS NULL)
-                """,
-                (resolved_at, reason, process_generation),
-            )
+        rows = self.connection.execute(
+            """
+            UPDATE pending_interactions SET
+              status = 'orphaned_after_app_server_exit',
+              resolved_at = COALESCE(resolved_at, ?),
+              last_error = COALESCE(last_error, ?)
+            WHERE status = 'pending' AND method <> ?
+              AND (? IS NULL OR process_generation = ? OR process_generation IS NULL)
+            RETURNING interaction_id
+            """,
+            (resolved_at, reason, PI_USER_INPUT_METHOD, process_generation, process_generation),
+        ).fetchall()
         for row in rows:
             self._record_pending_interaction_event_uncommitted(
                 str(row["interaction_id"]),
@@ -281,7 +258,7 @@ class DiagnosticStoreMixin:
                 created_at=resolved_at,
             )
         self.connection.commit()
-        return int(cursor.rowcount)
+        return len(rows)
 
     def record_pending_interaction_event(
         self,

@@ -118,7 +118,9 @@ class CentralWorker:
         return int(worker_active_turns_snapshot(self.service.storage).get("activeTurnCount") or 0)
 
     async def _process_worker_commands(self) -> None:
-        for command in self.service.storage.list_worker_commands(status="queued", limit=10):
+        for command in self.service.storage.list_worker_commands_for_execution(
+            worker_id=self.worker_id, now=_now_iso(), limit=10,
+        ):
             command_id = str(command.get("command_id") or "")
             command_type = str(command.get("command_type") or "")
             request = _json_dict(command.get("request_json"))
@@ -190,6 +192,7 @@ class CentralWorker:
             worker_config_fingerprint=self.service._config_fingerprint,
             allow_cross_config_recovery=self.service._allow_cross_config_recovery,
             pi_enabled=self.service._pi_runner is not None,
+            worker_id=self.worker_id,
         )
         for operation in operations:
             operation_id = str(operation.get("operation_id") or "")
@@ -229,7 +232,7 @@ class CentralWorker:
                 slot_claim=decision["slotClaim"],
                 scheduled_at=_now_iso(),
             )
-            self.service._schedule_operation_if_needed(operation)
+            self.service._schedule_operation_if_needed(operation, affinity_checked=True)
 
     def _store_command_status_snapshot(self, command_type: str, result: dict[str, Any]) -> None:
         if command_type != "codex_get_runtime_capabilities":
@@ -342,7 +345,7 @@ class CentralWorker:
               LEFT JOIN tracked_turns AS turns ON turns.turn_id = ops.turn_id
              WHERE ops.status IN ({','.join('?' for _ in starting)})
                 OR turns.status IN ({','.join('?' for _ in turn_active)})
-                OR (ops.status = 'running' AND ops.turn_id LIKE 'pi:%')
+                OR (ops.status IN ('running', 'waiting_for_user_input') AND ops.turn_id LIKE 'pi:%')
                 OR sched.queue_status = 'scheduled'
              ORDER BY ops.updated_at DESC
             """,

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .statuses import PI_USER_INPUT_METHOD
+
 
 class WorkerStoreMixin:
     def upsert_worker(
@@ -377,6 +379,33 @@ class WorkerStoreMixin:
                 """,
                 (limit,),
             ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_worker_commands_for_execution(self, *, worker_id: str, now: str, limit: int) -> list[dict[str, Any]]:
+        # Live Pi controls must run on the worker holding its stdin. If the lease
+        # is gone, any worker may return a stale-target error instead of queuing forever.
+        rows = self.connection.execute(
+            """
+            SELECT command.*
+            FROM codex_worker_commands AS command
+            LEFT JOIN pending_interactions AS input
+              ON command.command_type = 'codex_answer_pending_interaction'
+              AND input.interaction_id = command.request_json ->> '$.arguments.interaction_id'
+              AND input.method = ? AND input.status = 'pending'
+            LEFT JOIN codex_operations AS target
+              ON target.operation_id = CASE
+                WHEN input.interaction_id IS NOT NULL THEN substr(input.turn_id, 4)
+                WHEN command.command_type = 'codex_interrupt_turn'
+                  THEN command.request_json ->> '$.arguments.operation_id'
+              END AND target.request_json ->> 'runner' = 'pi_rpc'
+            WHERE command.status = 'queued'
+              AND (target.lease_owner IS NULL OR target.lease_owner = ?
+                OR target.lease_expires_at IS NULL OR target.lease_expires_at <= ?)
+            ORDER BY command.updated_at ASC
+            LIMIT ?
+            """,
+            (PI_USER_INPUT_METHOD, worker_id, now, limit),
+        ).fetchall()
         return [dict(row) for row in rows]
 
     def update_worker_command(self, command_id: str, **fields: Any) -> None:

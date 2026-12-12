@@ -14,17 +14,17 @@ State and logs are stored under `work/external_mcp_client/`.
 
 ## Common Commands
 
-```powershell
-python .\scripts\external_mcp_client.py smoke
+```text
+python scripts/external_mcp_client.py smoke
 
-python .\scripts\external_mcp_client.py daemon-start
-python .\scripts\external_mcp_client.py daemon-status
-python .\scripts\external_mcp_client.py tools-list --compact
-python .\scripts\external_mcp_client.py call codex_get_worker_status --daemon --json "{}"
+python scripts/external_mcp_client.py daemon-start
+python scripts/external_mcp_client.py daemon-status
+python scripts/external_mcp_client.py tools-list --compact
+python scripts/external_mcp_client.py call codex_get_worker_status --daemon --json "{}"
 
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_code_change
-python .\scripts\external_mcp_client.py run-live-test --scenario baseline --archive-report
-python .\scripts\external_mcp_client.py daemon-stop
+python scripts/external_mcp_client.py daemon-restart-mcp --reason after_code_change
+python scripts/external_mcp_client.py run-live-test --scenario baseline --archive-report
+python scripts/external_mcp_client.py daemon-stop
 ```
 
 By default the helper loads the environment from the local `.codex/config.toml`
@@ -37,18 +37,27 @@ PYTHONIOENCODING=utf-8
 ```
 
 That keeps the external test client fingerprint aligned with the central worker.
-For local sandbox live tests, point the helper at your own Codex projects root:
+For local sandbox live tests, point the helper at your own Codex projects root.
+Separate multiple roots with a semicolon in either shell.
 
-```text
-CODEX_ALLOWED_ROOTS=<path-to-your-codex-projects-root>;<optional-second-root>
+Bash (Linux/macOS):
+
+```bash
+export CODEX_ALLOWED_ROOTS="$HOME/Projects"
+```
+
+PowerShell (Windows, `pwsh`):
+
+```powershell
+$env:CODEX_ALLOWED_ROOTS = "$HOME/Projects"
 ```
 
 If the local entry is absent, `daemon-start` falls back to the existing parent
 directory of the three test projects. For another machine or a narrower test
 scope, pass roots explicitly:
 
-```powershell
-python .\scripts\external_mcp_client.py daemon-start --allowed-root <path-to-your-codex-projects-root>
+```text
+python scripts/external_mcp_client.py daemon-start --allowed-root "<path-to-your-codex-projects-root>"
 ```
 
 The live-test scenarios look for three sandbox projects named `TestProject1`,
@@ -65,8 +74,8 @@ Codex Desktop only reloads MCP entries when the session is restarted. That is
 inconvenient during MCP development. This external client starts the MCP server
 directly from the current checkout, so after a code change we can run:
 
-```powershell
-python .\scripts\external_mcp_client.py daemon-restart-mcp --reason after_fix
+```text
+python scripts/external_mcp_client.py daemon-restart-mcp --reason after_fix
 ```
 
 Then live tests use the updated MCP code without touching the Codex Desktop
@@ -84,9 +93,9 @@ The baseline scenario checks:
 - runtime capabilities refresh;
 - sandbox project discovery;
 - sandbox preflight for:
-  - `<sandbox-root>\TestProject1`
-  - `<sandbox-root>\TestProject2`
-  - `<sandbox-root>\TestProject3`
+  - `<sandbox-root>/TestProject1`
+  - `<sandbox-root>/TestProject2`
+  - `<sandbox-root>/TestProject3`
 
 Findings are written to `corrective_action_plan.md`. The old report can be
 archived automatically with `--archive-report`.

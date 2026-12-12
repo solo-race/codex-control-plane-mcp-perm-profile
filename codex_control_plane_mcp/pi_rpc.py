@@ -2,15 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 
 class PiRpcError(Exception):
     pass
+
+
+_STEER_REQUEST_PREFIX = "plane-steer:"
+_RPC_TIMEOUT_SECONDS = 300
+
+
+@dataclass(slots=True)
+class PiSteerReceipt:
+    status: str
+    error: str | None = None
 
 
 @dataclass(slots=True)
@@ -22,13 +33,51 @@ class PiTurnResult:
 
 
 @dataclass(slots=True)
+class PiQuestion:
+    interaction_id: str
+    request_id: str
+    method: str
+    title: str
+    message: str | None
+    options: list[str]
+    placeholder: str | None
+    timeout_ms: int | float | None
+
+    @classmethod
+    def from_record(cls, record: dict[str, Any]) -> PiQuestion:
+        request_id, method, title = record.get("id"), record["method"], record.get("title")
+        options = record.get("options") if method == "select" else []
+        message = record.get("message") if method == "confirm" else None
+        placeholder = record.get("placeholder") if method == "input" else None
+        timeout_ms = record.get("timeout")
+        if (
+            not isinstance(request_id, str) or not request_id
+            or not isinstance(title, str)
+            or not isinstance(options, list) or not all(isinstance(option, str) for option in options)
+            or (method == "confirm" and not isinstance(message, str))
+            or (placeholder is not None and not isinstance(placeholder, str))
+            or (timeout_ms is not None and (type(timeout_ms) not in (int, float) or not 0 <= timeout_ms <= 2**31 - 1))
+        ):
+            raise PiRpcError(f"Pi RPC sent an invalid {method} request.")
+        return cls("int_" + uuid.uuid4().hex, request_id, method, title, message, options, placeholder, timeout_ms)
+
+
+@dataclass(slots=True)
 class _Session:
     process: asyncio.subprocess.Process | None = None
     operation_id: str | None = None
     accepted: bool = False
+    settled: bool = False
     cancel_requested: bool = False
     abort_pending: bool = False
-    persisted: bool = False
+    rpc_deadline: asyncio.Timeout | None = None
+    turn_deadline: asyncio.Timeout | None = None
+    prompt_active: bool = False
+    ack_time_remaining: float | None = None
+    on_question: Callable[[PiQuestion], None] | None = None
+    on_question_closed: Callable[[str, str], None] | None = None
+    questions: dict[str, tuple[PiQuestion, asyncio.TimerHandle | None]] = field(default_factory=dict)
+    pending_steers: dict[str, asyncio.Future[PiSteerReceipt]] = field(default_factory=dict)
 
     def send(self, command: str, request_id: str, **params: Any) -> None:
         assert self.process is not None and self.process.stdin is not None
@@ -45,6 +94,15 @@ class _Session:
                 record = json.loads(line)
             except ValueError as exc:
                 raise PiRpcError("Pi RPC sent invalid or oversized JSONL.") from exc
+            if isinstance(record, dict):
+                request_id = record.get("id")
+                if isinstance(request_id, str) and request_id.startswith(_STEER_REQUEST_PREFIX):
+                    receipt = self.pending_steers.pop(request_id, None)
+                    if receipt is not None and not receipt.done():
+                        receipt.set_result(_steer_receipt(record))
+                    continue
+                if record.get("type") == "response" and record.get("command") == "steer":
+                    continue  # An uncorrelated receipt proves nothing.
             if not isinstance(record, dict) or not isinstance(record.get("type"), str):
                 raise PiRpcError("Pi RPC sent an invalid record.")
             if record["type"] != "extension_ui_request":
@@ -52,8 +110,47 @@ class _Session:
             method = record.get("method")
             if method in ("notify", "setStatus", "setWidget", "setTitle", "set_editor_text"):
                 continue
+            if method in ("select", "confirm", "input") and self.prompt_active and not self.settled and self.on_question:
+                question = PiQuestion.from_record(record)
+                if self.cancel_requested:
+                    if not self.accepted:
+                        raise PiRpcError("Pi prompt was cancelled while waiting for input.")
+                    self.send("extension_ui_response", question.request_id, cancelled=True)
+                else:
+                    self.open_question(question)
+                continue
             kind = method if method in ("select", "confirm", "input", "editor") else "unsupported request"
             raise PiRpcError(f"Pi interaction blocked ({kind}): this host cannot relay the request; no response was sent.")
+
+    def open_question(self, question: PiQuestion) -> None:
+        assert self.on_question is not None
+        loop = asyncio.get_running_loop()
+        if any(pending.request_id == question.request_id for pending, _ in self.questions.values()):
+            raise PiRpcError("Pi RPC reused a pending extension UI request id.")
+        if not self.accepted and self.rpc_deadline is not None and (when := self.rpc_deadline.when()) is not None:
+            # An extension command can ask before acknowledging the prompt.
+            self.ack_time_remaining = max(0, when - loop.time())
+            self.rpc_deadline.reschedule(None)
+        timer = None
+        if question.timeout_ms:
+            timer = loop.call_later(question.timeout_ms / 1000, self.close_question, question.interaction_id, "expired")
+        self.questions[question.interaction_id] = question, timer
+        self.on_question(question)
+
+    def close_question(self, interaction_id: str, status: str | None = None) -> None:
+        _, timer = self.questions.pop(interaction_id)
+        if timer is not None:
+            timer.cancel()
+        if not self.questions and self.ack_time_remaining is not None:
+            if self.rpc_deadline is not None and not self.accepted:
+                self.rpc_deadline.reschedule(asyncio.get_running_loop().time() + self.ack_time_remaining)
+            self.ack_time_remaining = None
+        if status is not None and self.on_question_closed is not None:
+            self.on_question_closed(interaction_id, status)
+
+    def finish_questions(self) -> None:
+        for interaction_id in list(self.questions):
+            self.close_question(interaction_id, "failed")
 
     async def request(self, command: str, **params: Any) -> dict[str, Any]:
         self.send(command, command, **params)
@@ -64,10 +161,13 @@ class _Session:
             if record["type"] == "response":
                 return _response_data(record, command=command, request_id=command)
 
-    async def check_idle(self, path: Path) -> dict[str, Any]:
+    async def check_idle(self, path: Path | None) -> dict[str, Any]:
         state = await self.request("get_state")
+        session_file = state.get("sessionFile")
         if (
-            state.get("sessionFile") != str(path)
+            not isinstance(session_file, str)
+            or not Path(session_file).is_absolute()
+            or (path is not None and session_file != str(path))
             or state.get("isStreaming") is not False
             or state.get("isCompacting") is not False
             or state.get("pendingMessageCount") != 0
@@ -102,9 +202,30 @@ class _Session:
 
     def request_abort(self) -> None:
         self.cancel_requested = True
+        if not self.accepted and self.questions:
+            # A preflight extension can be blocked in a dialog. Close the
+            # process rather than let a synthetic answer continue the prompt.
+            self.prompt_active = False
+            self.finish_questions()
+            assert self.process is not None
+            with suppress(ProcessLookupError):
+                self.process.terminate()
         if self.accepted and not self.abort_pending:
-            self.send("abort", f"{self.operation_id}:abort")
+            if self.rpc_deadline is not None and self.rpc_deadline.when() is None:
+                self.rpc_deadline.reschedule(asyncio.get_running_loop().time() + _RPC_TIMEOUT_SECONDS)
             self.abort_pending = True
+            try:
+                self.send("abort", f"{self.operation_id}:abort")
+                for question, _ in self.questions.values():
+                    self.send("extension_ui_response", question.request_id, cancelled=True)
+            finally:
+                self.finish_questions()
+
+    def finish_steers(self, reason: str) -> None:
+        for receipt in self.pending_steers.values():
+            if not receipt.done():
+                receipt.set_result(PiSteerReceipt("unknown", reason))
+        self.pending_steers.clear()
 
     async def close(self) -> None:
         if self.process is None:
@@ -155,7 +276,7 @@ def _has_bound_session_file(path: Path, cwd: Path) -> bool:
         or not isinstance(header.get("id"), str)
         or header.get("cwd") != str(cwd)
     ):
-        raise PiRpcError("The persisted Pi session is not bound to the registered project cwd.")
+        raise PiRpcError("The persisted Pi session is not bound to the task cwd.")
     return True
 
 
@@ -170,16 +291,23 @@ def _response_data(record: dict[str, Any], *, command: str, request_id: str) -> 
     return data if isinstance(data, dict) else {}
 
 
+def _steer_receipt(record: dict[str, Any]) -> PiSteerReceipt:
+    if record.get("type") == "response" and record.get("command") == "steer":
+        if record.get("success") is False:
+            detail = record.get("error")
+            return PiSteerReceipt("rejected", detail[:500] if isinstance(detail, str) and detail else "Pi rejected steer.")
+        data = record.get("data")
+        if record.get("success") is True and isinstance(data, dict) and data.get("disposition") in ("queued", "handled"):
+            return PiSteerReceipt(data["disposition"])
+    return PiSteerReceipt("unknown", "Pi sent an unrecognized steer receipt; the command was not retried.")
+
+
 class PiRpcRunner:
     def __init__(self, executable: Path, state_dir: Path, *, capacity: int) -> None:
         self.executable = executable.absolute()
         self.state_dir = state_dir.resolve() / "pi-rpc"
         self.capacity = max(1, capacity)
         self._sessions: dict[str, _Session] = {}
-
-    def session_file(self, session_id: str) -> Path:
-        # Callers pass a server-generated operation UUID, never a raw client path.
-        return self.state_dir / "sessions" / f"{session_id}.jsonl"
 
     async def run(
         self,
@@ -189,15 +317,23 @@ class PiRpcRunner:
         cwd: Path,
         resume: bool,
         message: str,
-        timeout: int,
-        on_accepted: Callable[[str], None],
+        timeout: int | None,
+        on_accepted: Callable[[str, Path], None],
         on_progress: Callable[[str], None],
         on_selection: Callable[[dict[str, str]], None],
+        on_question: Callable[[PiQuestion], None] | None = None,
+        on_question_closed: Callable[[str, str], None] | None = None,
+        saved_session_file: Path | None = None,
+        title: str | None = None,
         provider: str | None = None,
         model_id: str | None = None,
         thinking_level: str | None = None,
     ) -> PiTurnResult:
-        path = self.session_file(session_id)
+        path = None
+        if resume:
+            # Old operation rows have no Pi-reported path; reopen their existing
+            # file in place. Neither path comes from a client-supplied filename.
+            path = saved_session_file or self.state_dir / "sessions" / f"{session_id}.jsonl"
         session = self._sessions.get(session_id)
         if session is not None and session.operation_id is not None:
             raise PiRpcError("Another Pi turn is already active in this session.")
@@ -210,39 +346,104 @@ class PiRpcRunner:
                 evicted = self._sessions.pop(idle_id)
             session = self._sessions[session_id] = _Session()
         session.operation_id = operation_id
-        session.accepted = session.cancel_requested = session.abort_pending = False
+        session.accepted = session.settled = session.cancel_requested = session.abort_pending = False
+        session.on_question, session.on_question_closed = on_question, on_question_closed
         keep = False
         try:
             if evicted is not None:
                 await evicted.close()
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout if timeout is not None else _RPC_TIMEOUT_SECONDS) as deadline:
+                # Without a turn budget, bound startup through prompt acknowledgement,
+                # then reuse this timer only if the caller requests abort.
+                session.rpc_deadline = deadline if timeout is None else None
+                session.turn_deadline = deadline if timeout is not None else None
                 live = session.process is not None and session.process.returncode is None
-                persisted = _has_bound_session_file(path, cwd)
-                if resume and not persisted and (not live or session.persisted):
+                persisted = path is not None and _has_bound_session_file(path, cwd)
+                if resume and not persisted and not live:
                     raise PiRpcError("The persisted Pi session is missing; a new session was not started.")
                 if not live:
                     await self._start(session, path, cwd)
                 state = await session.check_idle(path)
+                path = Path(state["sessionFile"])
                 if not session.cancel_requested:
                     selection = await session.select(
                         path, state, provider=provider, model_id=model_id, thinking_level=thinking_level,
                     )
                     if selection:
                         on_selection(selection)
+                    if not resume and title and not session.cancel_requested:
+                        await session.request("set_session_name", name=title)
                 if session.cancel_requested:
                     result = PiTurnResult("interrupted")
                 else:
-                    result = await self._turn(session, path, operation_id, message, on_accepted, on_progress)
-                # Remember a saved session even if its file disappears during the turn.
-                session.persisted = persisted or path.is_file()
-            keep = True
+                    try:
+                        result = await self._turn(session, path, operation_id, message, on_accepted, on_progress)
+                    except PiRpcError:
+                        if not session.cancel_requested or session.accepted:
+                            raise
+                        result = PiTurnResult("interrupted")
+                # Saved histories must have no Plane writer by the time the
+                # operation is terminal. An unsaved native command can still
+                # be followed up through the same live Plane process.
+                keep = result.status != "interrupted" and not (persisted or path.is_file())
             return result
         finally:
+            session.prompt_active = False
+            session.rpc_deadline = session.turn_deadline = None
+            session.finish_questions()
+            session.on_question = session.on_question_closed = None
+            session.finish_steers("Pi turn closed before a steer receipt; the command was not retried.")
             if not keep:
                 del self._sessions[session_id]
                 await session.close()
             else:
                 session.operation_id = None
+
+    def answer(
+        self, *, session_id: str, operation_id: str, interaction_id: str, response: dict[str, Any],
+    ) -> bool:
+        session = self._sessions.get(session_id)
+        if (
+            session is None or session.operation_id != operation_id or not session.prompt_active
+            or session.settled or session.cancel_requested or interaction_id not in session.questions
+            or session.process is None or session.process.returncode is not None
+            or session.process.stdin is None or session.process.stdin.is_closing()
+        ):
+            return False
+        question, timer = session.questions[interaction_id]
+        now = asyncio.get_running_loop().time()
+        if timer is not None and timer.when() <= now:
+            session.close_question(interaction_id, "expired")
+            return False
+        if session.turn_deadline is not None and session.turn_deadline.when() <= now:
+            return False
+        session.send("extension_ui_response", question.request_id, **response)
+        session.close_question(interaction_id)
+        return True
+
+    async def steer(
+        self, *, session_id: str, target_operation_id: str, operation_id: str, message: str, timeout: int,
+    ) -> PiSteerReceipt:
+        session = self._sessions.get(session_id)
+        if (
+            session is None or session.operation_id != target_operation_id or not session.accepted
+            or session.settled or session.cancel_requested
+            or session.process is None or session.process.returncode is not None
+        ):
+            return PiSteerReceipt("not_sent", "The target Pi turn is no longer active in this worker.")
+        request_id = f"{_STEER_REQUEST_PREFIX}{operation_id}"
+        receipt = asyncio.get_running_loop().create_future()
+        session.pending_steers[request_id] = receipt
+        try:
+            session.send("steer", request_id, message=message)
+            async with asyncio.timeout(timeout):
+                return await receipt
+        except TimeoutError:
+            return PiSteerReceipt("unknown", "Pi did not acknowledge steer before the timeout; the command was not retried.")
+        except (OSError, RuntimeError):
+            return PiSteerReceipt("unknown", "Pi steer could not be confirmed on the RPC connection; the command was not retried.")
+        finally:
+            session.pending_steers.pop(request_id, None)
 
     def interrupt(self, operation_id: str) -> bool:
         for session in self._sessions.values():
@@ -256,13 +457,13 @@ class PiRpcRunner:
             await session.close()
         self._sessions.clear()
 
-    async def _start(self, session: _Session, path: Path, cwd: Path) -> None:
-        self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        path.parent.mkdir(mode=0o700, exist_ok=True)
+    async def _start(self, session: _Session, path: Path | None, cwd: Path) -> None:
+        args = ["--mode", "rpc"]
+        if path is not None:
+            args.extend(("--session", str(path)))
         session.process = await asyncio.create_subprocess_exec(
             str(self.executable),
-            "--mode", "rpc",
-            "--session", str(path),
+            *args,
             cwd=cwd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -276,10 +477,11 @@ class PiRpcRunner:
         path: Path,
         operation_id: str,
         message: str,
-        on_accepted: Callable[[str], None],
+        on_accepted: Callable[[str, Path], None],
         on_progress: Callable[[str], None],
     ) -> PiTurnResult:
         assert session.process is not None and session.process.stdin is not None
+        session.prompt_active = True
         session.send("prompt", operation_id, message=message)
         await session.process.stdin.drain()
         text = preview = ""
@@ -292,6 +494,8 @@ class PiRpcRunner:
         extension_error = None
         while not (session.accepted and settled and not session.abort_pending):
             record = await session.read()
+            if not session.prompt_active:
+                return PiTurnResult("interrupted")
             match record["type"]:
                 case "response" if record.get("id") == f"{operation_id}:abort" and session.abort_pending:
                     _response_data(record, command="abort", request_id=f"{operation_id}:abort")
@@ -301,13 +505,17 @@ class PiRpcRunner:
                     disposition = data.get("disposition")
                     if disposition not in ("started", "handled"):
                         raise PiRpcError("Pi RPC did not start the requested prompt.")
-                    on_accepted(disposition)
+                    on_accepted(disposition, path)
                     if disposition == "handled":
+                        session.prompt_active = False
+                        session.finish_questions()
                         await session.check_idle(path)
                         if extension_error:
                             return PiTurnResult("failed", error=extension_error)
                         return PiTurnResult("completed")
                     session.accepted = True
+                    if session.rpc_deadline is not None:
+                        session.rpc_deadline.reschedule(None)
                     if session.cancel_requested and not settled:
                         session.request_abort()
                 case "response":
@@ -339,7 +547,9 @@ class PiRpcRunner:
                 case "agent_settled":
                     if not isinstance(record.get("aborted"), bool):
                         raise PiRpcError("Pi RPC sent invalid terminal run state.")
-                    settled = True
+                    settled = session.settled = True
+                    session.finish_questions()
+                    session.finish_steers("Pi turn ended before a steer receipt; the command was not retried.")
                     aborted = record["aborted"]
         if aborted:
             return PiTurnResult("interrupted", text, settled=True)
