@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -16,6 +17,21 @@ from codex_control_plane_mcp.tools import ToolService
 from codex_control_plane_mcp.worker import CentralWorker
 
 from .helpers import FakeAppServer, _search_service_config
+
+
+@contextmanager
+def movable_loop_clock():
+    loop = asyncio.get_running_loop()
+    now = loop.time
+    offset = 0
+
+    def advance(seconds: int) -> None:
+        nonlocal offset
+        offset += seconds
+
+    # A deliberate clock jump is not a slow event-loop callback.
+    with patch.object(loop, "time", lambda: now() + offset), patch.object(loop, "slow_callback_duration", float("inf")):
+        yield advance
 
 
 class PiRpcTests(unittest.IsolatedAsyncioTestCase):
@@ -788,26 +804,112 @@ class PiRpcTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assert_processes_reaped()
 
+    async def test_omitted_deadline_allows_start_and_persisted_resume_past_300_seconds(self) -> None:
+        first = await self.submit("first")
+        self.assertTrue(first["ok"], first)
+        with movable_loop_clock() as advance:
+            async def complete_past_default(submitted: dict, message: str) -> None:
+                self.assertTrue(submitted["ok"], submitted)
+                operation = submitted["operationId"]
+                row = self.worker_service.storage.get_operation(operation)
+                self.assertNotIn("timeout_seconds", json.loads(row["request_json"]))
+                await self.worker._schedule_startable_operations()
+                await self.wait_fixture("agent-ended")
+                await self.wait_status(operation, "running")
+                advance(301)
+                # Let any expired deadline run before the fake sends agent_settled.
+                await asyncio.sleep(0.01)
+                self.assertEqual("running", (await self.status(operation))["status"])
+                (self.root / "finish-first").touch()
+                done = await self.wait_status(operation, "completed")
+                self.assertEqual(first["chatId"], done["chatId"])
+                self.assertTrue(done["finalReport"]["text"].endswith(message))
+                (self.root / "finish-first").unlink()
+                (self.root / "agent-ended").unlink()
+
+            await complete_past_default(first, "first")
+            resumed = await self.submit("deadline resume", operation_type="send_message", chat_id=first["chatId"])
+            await complete_past_default(resumed, "deadline resume")
+        self.assert_processes_reaped()
+        self.assertEqual(["first", "deadline resume"], self.session_files()[0].read_text().splitlines()[1:])
+
+    async def test_omitted_turn_deadline_still_bounds_subprocess_start(self) -> None:
+        entered = asyncio.Event()
+
+        async def hung_start(*args: object) -> None:
+            entered.set()
+            await asyncio.Future()
+
+        with movable_loop_clock() as advance, patch.object(self.worker_service._pi_runner, "_start", hung_start):
+            submitted = await self.submit("stalled subprocess start")
+            await self.worker._schedule_startable_operations()
+            await asyncio.wait_for(entered.wait(), timeout=4)
+            advance(301)
+            failed = await self.wait_status(submitted["operationId"], "failed")
+        self.assertIn("timed out", failed["lastError"])
+        self.assertFalse((self.root / "launches").exists())
+
+    async def test_omitted_turn_deadline_still_bounds_missing_startup_rpc_replies(self) -> None:
+        for rpc in ("get_state", "set_session_name", "prompt"):
+            with self.subTest(rpc=rpc), movable_loop_clock() as advance:
+                marker = self.root / f"drop-{rpc}"
+                marker.touch()
+                submitted = await self.submit(f"missing {rpc} reply", title="Name the session", dedup_policy="idempotency_only")
+                await self.worker._schedule_startable_operations()
+                await self.wait_fixture(marker.with_suffix(".received").name)
+                advance(301)
+                failed = await self.wait_status(submitted["operationId"], "failed")
+                self.assertIn("timed out", failed["lastError"])
+                self.assertFalse(failed["runnerState"]["promptAcceptedAt"])
+                self.assert_processes_reaped()
+                marker.unlink()
+
+    async def test_omitted_turn_deadline_still_bounds_missing_steer_and_abort_receipts(self) -> None:
+        with movable_loop_clock() as advance:
+            target = await self.start_steer_target()
+            operation = target["operationId"]
+            advance(301)
+            (self.root / "drop-steer").touch()
+            steer = await self.submit_steer(target, "steer with no receipt")
+            await self.worker._schedule_startable_operations()
+            await self.wait_fixture("drop-steer.received")
+            advance(301)
+            receipt = await self.wait_status(steer["operationId"], "failed")
+            self.assertEqual("unknown", receipt["steerState"]["outcome"])
+            self.assertIn("before the timeout", receipt["lastError"])
+            self.assertEqual("running", (await self.status(operation))["status"])
+            (self.root / "drop-abort").touch()
+            command = await self.client.call("codex_interrupt_turn", {"operation_id": operation})
+            self.assertTrue(command["ok"], command)
+            interrupt = asyncio.create_task(self.worker._process_worker_commands())
+            try:
+                await self.wait_fixture("drop-abort.received")
+                advance(301)
+                failed = await self.wait_status(operation, "failed")
+                self.assertIn("timed out", failed["lastError"])
+            finally:
+                await interrupt
+        self.assert_processes_reaped()
+        self.assertEqual(["get_state", "prompt", "steer", "abort"], [command["type"] for command in self.commands()])
+
     async def test_explicit_timeout_outlasts_default_then_fails_once_without_replay(self) -> None:
-        # Shorten the old implicit limit; the real runner must still use the request's limit.
-        with patch("codex_control_plane_mcp.operation_service.DEFAULT_TOOL_START_TIMEOUT_SECONDS", 1):
-            started = await self.submit("timeout", timeout_seconds=3, client_request_id="pi-timeout")
+        with movable_loop_clock() as advance:
+            started = await self.submit("timeout", timeout_seconds=600, client_request_id="pi-timeout")
             operation = started["operationId"]
-            loop = asyncio.get_running_loop()
-            dispatched_at = loop.time()
             await self.worker._schedule_startable_operations()
             await self.wait_status(operation, "running", progress=True)
-            await asyncio.sleep(1.05)
+            advance(301)
+            await asyncio.sleep(0.01)
             self.assertEqual("running", (await self.status(operation))["status"])
+            advance(300)
             failed = await self.wait_status(operation, "failed")
-            self.assertGreaterEqual(loop.time() - dispatched_at, 3)
         self.assertEqual("Pi RPC timed out; the prompt was not retried.", failed["lastError"])
         self.assertEqual(1, failed["attemptCount"])
         self.assertFalse(failed.get("finalReport"))
         self.assert_processes_reaped()
         path, = self.session_files()
         self.assertEqual("timeout", path.read_text().splitlines()[-1])
-        duplicate = await self.submit("timeout", timeout_seconds=3, client_request_id="pi-timeout")
+        duplicate = await self.submit("timeout", timeout_seconds=600, client_request_id="pi-timeout")
         self.assertEqual(operation, duplicate["operationId"])
         self.assertEqual("failed", duplicate["status"])
         await self.worker._schedule_startable_operations()

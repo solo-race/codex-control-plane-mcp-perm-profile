@@ -972,6 +972,8 @@ class McpDefinitionTests(unittest.TestCase):
                 self.assertEqual(thread_id, fake.thread_resume_calls[0]["thread_id"])
                 self.assertEqual("custom-resume", fake.thread_resume_calls[0]["model"])
                 self.assertEqual("future-effort", fake.thread_resume_calls[0]["reasoning_effort"])
+                for call in [*fake.thread_start_calls, *fake.thread_resume_calls, *fake.turn_start_calls]:
+                    self.assertEqual(300, call["timeout_seconds"])
                 self.assertEqual(
                     [("custom-start", "high"), ("custom-resume", "future-effort")],
                     [(call["model"], call["effort"]) for call in fake.turn_start_calls],

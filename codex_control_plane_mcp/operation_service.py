@@ -2496,7 +2496,7 @@ class OperationServiceMixin:
                 saved_session_file=Path(saved_session_file) if saved_session_file else None,
                 title=operation.get("title"),
                 message=payload["message"],
-                timeout=_bounded_int(payload.get("timeout_seconds", DEFAULT_TOOL_START_TIMEOUT_SECONDS), 1, 7200),
+                timeout=_bounded_int(payload["timeout_seconds"], 1, 7200) if "timeout_seconds" in payload else None,
                 on_accepted=accepted,
                 on_progress=progress,
                 provider=payload.get("provider"),

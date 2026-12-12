@@ -71,6 +71,10 @@ for line in sys.stdin:
     request = json.loads(line)
     with (root / "commands").open("a") as log:
         log.write(json.dumps(request) + "\n")
+    missing_reply = root / f"drop-{request['type']}"
+    if missing_reply.exists():
+        missing_reply.with_suffix(".received").touch()
+        continue
     match request["type"]:
         case "get_state":
             respond(
@@ -161,7 +165,7 @@ for line in sys.stdin:
                 continue
             assistant(text, stopReason="stop")
             emit("agent_end")
-            if message == "first":
+            if message in {"first", "deadline resume"}:
                 (root / "agent-ended").touch()
                 wait_for("finish-first")
             emit("agent_settled", aborted=False)

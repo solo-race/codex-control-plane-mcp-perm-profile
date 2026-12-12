@@ -14,6 +14,7 @@ class PiRpcError(Exception):
 
 
 _STEER_REQUEST_PREFIX = "plane-steer:"
+_RPC_TIMEOUT_SECONDS = 300
 
 
 @dataclass(slots=True)
@@ -38,6 +39,7 @@ class _Session:
     settled: bool = False
     cancel_requested: bool = False
     abort_pending: bool = False
+    rpc_deadline: asyncio.Timeout | None = None
     pending_steers: dict[str, asyncio.Future[PiSteerReceipt]] = field(default_factory=dict)
 
     def send(self, command: str, request_id: str, **params: Any) -> None:
@@ -125,6 +127,8 @@ class _Session:
     def request_abort(self) -> None:
         self.cancel_requested = True
         if self.accepted and not self.abort_pending:
+            if self.rpc_deadline is not None and self.rpc_deadline.when() is None:
+                self.rpc_deadline.reschedule(asyncio.get_running_loop().time() + _RPC_TIMEOUT_SECONDS)
             self.send("abort", f"{self.operation_id}:abort")
             self.abort_pending = True
 
@@ -224,7 +228,7 @@ class PiRpcRunner:
         cwd: Path,
         resume: bool,
         message: str,
-        timeout: int,
+        timeout: int | None,
         on_accepted: Callable[[str, Path], None],
         on_progress: Callable[[str], None],
         on_selection: Callable[[dict[str, str]], None],
@@ -256,7 +260,10 @@ class PiRpcRunner:
         try:
             if evicted is not None:
                 await evicted.close()
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout if timeout is not None else _RPC_TIMEOUT_SECONDS) as deadline:
+                # Without a turn budget, bound startup through prompt acknowledgement,
+                # then reuse this timer only if the caller requests abort.
+                session.rpc_deadline = deadline if timeout is None else None
                 live = session.process is not None and session.process.returncode is None
                 persisted = path is not None and _has_bound_session_file(path, cwd)
                 if resume and not persisted and not live:
@@ -283,6 +290,7 @@ class PiRpcRunner:
                 keep = result.status != "interrupted" and not (persisted or path.is_file())
             return result
         finally:
+            session.rpc_deadline = None
             session.finish_steers("Pi turn closed before a steer receipt; the command was not retried.")
             if not keep:
                 del self._sessions[session_id]
@@ -378,6 +386,8 @@ class PiRpcRunner:
                             return PiTurnResult("failed", error=extension_error)
                         return PiTurnResult("completed")
                     session.accepted = True
+                    if session.rpc_deadline is not None:
+                        session.rpc_deadline.reschedule(None)
                     if session.cancel_requested and not settled:
                         session.request_abort()
                 case "response":
